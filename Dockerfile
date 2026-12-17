@@ -12,6 +12,17 @@ RUN apt-get update && apt-get install -y \
     && docker-php-ext-install mysqli \
     && rm -rf /var/lib/apt/lists/*
 
+# PHP upload configuration
+RUN printf '%s\n' \
+    'file_uploads=On' \
+    'upload_max_filesize=64M' \
+    'post_max_size=70M' \
+    'max_execution_time=300' \
+    'max_input_time=300' \
+    'memory_limit=256M' \
+    'upload_tmp_dir=/tmp' \
+    > /usr/local/etc/php/conf.d/truthlens-upload.ini
+
 WORKDIR /var/www/html
 
 COPY . /var/www/html/
@@ -25,7 +36,8 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 RUN mkdir -p /var/www/html/uploads && \
     chown -R www-data:www-data /var/www/html/uploads && \
-    chmod -R 755 /var/www/html
+    chmod -R 755 /var/www/html && \
+    chmod 1777 /tmp
 
 RUN a2enmod rewrite
 
