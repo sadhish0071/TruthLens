@@ -1,10 +1,11 @@
+
 <?php
 ob_start();
 
 ini_set("display_errors", "0");
 ini_set("log_errors", "1");
-ini_set("max_execution_time", "0");
-set_time_limit(0);
+ini_set("max_execution_time", "300");
+set_time_limit(300);
 
 header("Content-Type: application/json; charset=UTF-8");
 
@@ -30,10 +31,7 @@ if ($_SERVER["REQUEST_METHOD"] !== "POST") {
     sendResponse(false, "Invalid request!", [], 405);
 }
 
-if (
-    empty($_FILES) &&
-    !empty($_SERVER["CONTENT_LENGTH"])
-) {
+if (empty($_FILES) && !empty($_SERVER["CONTENT_LENGTH"])) {
     sendResponse(false, "Upload size exceeds server limit.", [], 413);
 }
 
@@ -44,19 +42,14 @@ if (!isset($_FILES["media"])) {
 $file = $_FILES["media"];
 
 if ($file["error"] !== UPLOAD_ERR_OK) {
-    sendResponse(
-        false,
-        "Upload failed. Error code: " . $file["error"],
-        [],
-        400
-    );
+    sendResponse(false, "Upload failed. Error code: " . $file["error"], [], 400);
 }
 
 if (!is_uploaded_file($file["tmp_name"])) {
     sendResponse(false, "Invalid uploaded file.", [], 400);
 }
 
-/* Maximum upload size: 64 MB */
+/* Maximum file size: 64 MB */
 if ($file["size"] > 64 * 1024 * 1024) {
     sendResponse(false, "Maximum file size is 64 MB.", [], 413);
 }
@@ -79,30 +72,97 @@ if (!isset($allowed[$mime])) {
 
 $isImage = strpos($mime, "image/") === 0;
 
-/* Upload directory */
-$uploadDir = __DIR__ . "/uploads/";
-
-if (!is_dir($uploadDir)) {
-    if (!mkdir($uploadDir, 0755, true)) {
-        sendResponse(false, "Upload folder creation failed.", [], 500);
-    }
+/* Check PHP cURL extension */
+if (!extension_loaded("curl")) {
+    sendResponse(false, "PHP cURL extension is not enabled.", [], 500);
 }
 
-if (!is_writable($uploadDir)) {
-    sendResponse(false, "Upload folder is not writable.", [], 500);
+/* Cloudinary configuration */
+$cloudName = getenv("CLOUDINARY_CLOUD_NAME");
+$apiKey = getenv("CLOUDINARY_API_KEY");
+$apiSecret = getenv("CLOUDINARY_API_SECRET");
+
+if (!$cloudName || !$apiKey || !$apiSecret) {
+    sendResponse(false, "Cloudinary configuration is missing.", [], 500);
 }
 
-/* Unique filename */
+/* Unique filename and Cloudinary public ID */
 $filename = bin2hex(random_bytes(16)) . "." . $allowed[$mime];
+$publicId = pathinfo($filename, PATHINFO_FILENAME);
 
-$destination = $uploadDir . $filename;
-$filePath = "uploads/" . $filename;
+$timestamp = time();
+$folder = "truthlens";
 
-if (!move_uploaded_file($file["tmp_name"], $destination)) {
-    sendResponse(false, "Unable to save uploaded file.", [], 500);
+/* Create Cloudinary signature */
+$signatureString =
+    "folder=" . $folder .
+    "&public_id=" . $publicId .
+    "&timestamp=" . $timestamp .
+    $apiSecret;
+
+$signature = sha1($signatureString);
+
+/* Select Cloudinary resource type */
+$resourceType = $isImage ? "image" : "video";
+
+$cloudinaryUrl =
+    "https://api.cloudinary.com/v1_1/" .
+    rawurlencode($cloudName) . "/" .
+    $resourceType . "/upload";
+
+/* Prepare Cloudinary upload */
+$postFields = [
+    "file" => new CURLFile(
+        $file["tmp_name"],
+        $mime,
+        $filename
+    ),
+    "api_key" => $apiKey,
+    "timestamp" => $timestamp,
+    "folder" => $folder,
+    "public_id" => $publicId,
+    "signature" => $signature
+];
+
+$ch = curl_init($cloudinaryUrl);
+
+curl_setopt_array($ch, [
+    CURLOPT_POST => true,
+    CURLOPT_POSTFIELDS => $postFields,
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_CONNECTTIMEOUT => 30,
+    CURLOPT_TIMEOUT => 300,
+    CURLOPT_SSL_VERIFYPEER => true,
+    CURLOPT_SSL_VERIFYHOST => 2
+]);
+
+$cloudResponse = curl_exec($ch);
+$curlError = curl_error($ch);
+$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
+curl_close($ch);
+
+if ($cloudResponse === false || $curlError !== "") {
+    error_log("Cloudinary connection error: " . $curlError);
+    sendResponse(false, "Cloudinary connection failed.", [], 502);
 }
 
-/* Default analysis result */
+$cloudData = json_decode($cloudResponse, true);
+
+if (
+    $httpCode < 200 ||
+    $httpCode >= 300 ||
+    !is_array($cloudData) ||
+    empty($cloudData["secure_url"])
+) {
+    error_log("Cloudinary upload error: " . $cloudResponse);
+    sendResponse(false, "Cloudinary media upload failed.", [], 502);
+}
+
+/* Cloudinary permanent-access URL */
+$filePath = $cloudData["secure_url"];
+
+/* Default AI analysis result */
 $detectionResult = "Analysis Failed";
 $probability = null;
 
@@ -117,12 +177,12 @@ if (PHP_OS_FAMILY === "Windows") {
 $script = __DIR__ . DIRECTORY_SEPARATOR .
     ($isImage ? "image_test.py" : "video_test.py");
 
-/* Run AI analysis */
+/* Run AI analysis on temporary uploaded file */
 if (is_file($python) && is_file($script) && function_exists("exec")) {
 
     $command = escapeshellarg($python) . " " .
                escapeshellarg($script) . " " .
-               escapeshellarg($destination) . " 2>&1";
+               escapeshellarg($file["tmp_name"]) . " 2>&1";
 
     $output = [];
     $returnCode = 0;
@@ -134,7 +194,6 @@ if (is_file($python) && is_file($script) && function_exists("exec")) {
         $outputText = implode("\n", $output);
         $data = json_decode($outputText, true);
 
-        /* Also check individual output lines */
         if (!is_array($data)) {
             foreach (array_reverse($output) as $line) {
                 $decoded = json_decode(trim($line), true);
@@ -175,7 +234,7 @@ if (!isset($conn) || !($conn instanceof mysqli) || $conn->connect_error) {
     sendResponse(false, "Database connection failed.", [], 500);
 }
 
-/* Save upload record */
+/* Save Cloudinary URL in database */
 $stmt = $conn->prepare(
     "INSERT INTO media
     (file_name, file_type, file_path, detection_result, ai_probability)
@@ -183,6 +242,7 @@ $stmt = $conn->prepare(
 );
 
 if (!$stmt) {
+    error_log("Database prepare error: " . $conn->error);
     sendResponse(false, "Database query preparation failed.", [], 500);
 }
 
@@ -196,9 +256,12 @@ $stmt->bind_param(
 );
 
 if (!$stmt->execute()) {
+    error_log("Database insert error: " . $stmt->error);
     $stmt->close();
     sendResponse(false, "Database save failed.", [], 500);
 }
+
+$mediaId = $stmt->insert_id;
 
 $stmt->close();
 $conn->close();
@@ -222,6 +285,7 @@ if ($detectionResult === "Likely authentic") {
 
 /* Send JSON result */
 sendResponse(true, "Media processed successfully!", [
+    "media_id" => $mediaId,
     "file_name" => $filename,
     "file_type" => $mime,
     "file_path" => $filePath,
