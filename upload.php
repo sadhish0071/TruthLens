@@ -1,4 +1,3 @@
-
 <?php
 ob_start();
 
@@ -27,6 +26,21 @@ function sendResponse($success, $message, $extra = [], $status = 200) {
     exit;
 }
 
+/* Start session */
+if (session_status() !== PHP_SESSION_ACTIVE) {
+    session_start();
+}
+
+/* Check login */
+$userId = isset($_SESSION["user_id"])
+    ? (int)$_SESSION["user_id"]
+    : 0;
+
+if ($userId <= 0) {
+    sendResponse(false, "Please login before uploading media.", [], 401);
+}
+
+/* Request validation */
 if ($_SERVER["REQUEST_METHOD"] !== "POST") {
     sendResponse(false, "Invalid request!", [], 405);
 }
@@ -49,12 +63,12 @@ if (!is_uploaded_file($file["tmp_name"])) {
     sendResponse(false, "Invalid uploaded file.", [], 400);
 }
 
-/* Maximum file size: 64 MB */
+/* Maximum size: 64 MB */
 if ($file["size"] > 64 * 1024 * 1024) {
     sendResponse(false, "Maximum file size is 64 MB.", [], 413);
 }
 
-/* Allowed media types */
+/* Allowed MIME types */
 $allowed = [
     "image/jpeg" => "jpg",
     "image/png" => "png",
@@ -72,7 +86,7 @@ if (!isset($allowed[$mime])) {
 
 $isImage = strpos($mime, "image/") === 0;
 
-/* Check PHP cURL extension */
+/* Check cURL */
 if (!extension_loaded("curl")) {
     sendResponse(false, "PHP cURL extension is not enabled.", [], 500);
 }
@@ -86,14 +100,14 @@ if (!$cloudName || !$apiKey || !$apiSecret) {
     sendResponse(false, "Cloudinary configuration is missing.", [], 500);
 }
 
-/* Unique filename and Cloudinary public ID */
+/* Unique filename */
 $filename = bin2hex(random_bytes(16)) . "." . $allowed[$mime];
 $publicId = pathinfo($filename, PATHINFO_FILENAME);
 
 $timestamp = time();
 $folder = "truthlens";
 
-/* Create Cloudinary signature */
+/* Cloudinary signature */
 $signatureString =
     "folder=" . $folder .
     "&public_id=" . $publicId .
@@ -102,7 +116,6 @@ $signatureString =
 
 $signature = sha1($signatureString);
 
-/* Select Cloudinary resource type */
 $resourceType = $isImage ? "image" : "video";
 
 $cloudinaryUrl =
@@ -110,7 +123,7 @@ $cloudinaryUrl =
     rawurlencode($cloudName) . "/" .
     $resourceType . "/upload";
 
-/* Prepare Cloudinary upload */
+/* Cloudinary upload */
 $postFields = [
     "file" => new CURLFile(
         $file["tmp_name"],
@@ -143,7 +156,7 @@ $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 curl_close($ch);
 
 if ($cloudResponse === false || $curlError !== "") {
-    error_log("Cloudinary connection error: " . $curlError);
+    error_log("Cloudinary error: " . $curlError);
     sendResponse(false, "Cloudinary connection failed.", [], 502);
 }
 
@@ -159,25 +172,21 @@ if (
     sendResponse(false, "Cloudinary media upload failed.", [], 502);
 }
 
-/* Cloudinary permanent-access URL */
 $filePath = $cloudData["secure_url"];
 
-/* Default AI analysis result */
+/* AI analysis */
 $detectionResult = "Analysis Failed";
 $probability = null;
 
-/* Select Python environment */
 if (PHP_OS_FAMILY === "Windows") {
     $python = "C:\\xampp\\htdocs\\truthlens\\ai_env313\\Scripts\\python.exe";
 } else {
     $python = "/opt/truthlens-venv/bin/python";
 }
 
-/* Select AI script */
 $script = __DIR__ . DIRECTORY_SEPARATOR .
     ($isImage ? "image_test.py" : "video_test.py");
 
-/* Run AI analysis on temporary uploaded file */
 if (is_file($python) && is_file($script) && function_exists("exec")) {
 
     $command = escapeshellarg($python) . " " .
@@ -190,7 +199,6 @@ if (is_file($python) && is_file($script) && function_exists("exec")) {
     exec($command, $output, $returnCode);
 
     if ($returnCode === 0) {
-
         $outputText = implode("\n", $output);
         $data = json_decode($outputText, true);
 
@@ -234,11 +242,11 @@ if (!isset($conn) || !($conn instanceof mysqli) || $conn->connect_error) {
     sendResponse(false, "Database connection failed.", [], 500);
 }
 
-/* Save Cloudinary URL in database */
+/* Save media with logged-in user ID */
 $stmt = $conn->prepare(
     "INSERT INTO media
-    (file_name, file_type, file_path, detection_result, ai_probability)
-    VALUES (?, ?, ?, ?, ?)"
+    (file_name, file_type, file_path, detection_result, ai_probability, user_id)
+    VALUES (?, ?, ?, ?, ?, ?)"
 );
 
 if (!$stmt) {
@@ -247,12 +255,13 @@ if (!$stmt) {
 }
 
 $stmt->bind_param(
-    "ssssd",
+    "ssssdi",
     $filename,
     $mime,
     $filePath,
     $detectionResult,
-    $probability
+    $probability,
+    $userId
 );
 
 if (!$stmt->execute()) {
@@ -266,7 +275,7 @@ $mediaId = $stmt->insert_id;
 $stmt->close();
 $conn->close();
 
-/* Prepare result */
+/* Result information */
 $mediaType = $isImage ? "IMAGE" : "VIDEO";
 
 if ($detectionResult === "Likely authentic") {
@@ -283,7 +292,7 @@ if ($detectionResult === "Likely authentic") {
     $resultMessage = "Media was uploaded, but AI analysis could not be completed.";
 }
 
-/* Send JSON result */
+/* JSON response */
 sendResponse(true, "Media processed successfully!", [
     "media_id" => $mediaId,
     "file_name" => $filename,
