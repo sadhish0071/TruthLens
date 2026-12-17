@@ -1,4 +1,3 @@
-
 <?php
 /*
  * TRUTHLENS COMPLETE APPLICATION
