@@ -1,53 +1,104 @@
-
 <?php
-include "db.php";
+require_once "db.php";
 
-if (!isset($_GET["file"])) {
-    die("Invalid file request!");
+// Accept media ID from admin dashboard
+$id = filter_input(INPUT_GET, "id", FILTER_VALIDATE_INT);
+
+if (!$id || $id <= 0) {
+    http_response_code(400);
+    die("Invalid media request!");
 }
 
-$filename = basename($_GET["file"]);
+// Fetch media record
+$stmt = $conn->prepare("SELECT * FROM media WHERE id = ? LIMIT 1");
 
-$stmt = $conn->prepare("SELECT * FROM media WHERE file_name = ?");
-$stmt->bind_param("s", $filename);
+if (!$stmt) {
+    die("Database query error.");
+}
+
+$stmt->bind_param("i", $id);
 $stmt->execute();
 
-$result = $stmt->get_result();
+$queryResult = $stmt->get_result();
 
-if ($result->num_rows === 0) {
+if (!$queryResult || $queryResult->num_rows === 0) {
+    http_response_code(404);
     die("Media not found!");
 }
 
-$media = $result->fetch_assoc();
+$media = $queryResult->fetch_assoc();
 
-$fileName = $media["file_name"];
-$fileType = $media["file_type"];
-$filePath = $media["file_path"];
-$detectionResult = $media["detection_result"];
-$probability = $media["ai_probability"];
+$fileName = $media["file_name"] ?? "";
+$fileType = strtolower($media["file_type"] ?? "");
+$filePath = trim($media["file_path"] ?? "");
+$detectionResult = $media["detection_result"] ?? "Inconclusive";
+$probability = $media["ai_probability"] ?? null;
 
-$isImage = strpos($fileType, "image/") === 0;
-$mediaType = $isImage ? "IMAGE" : "VIDEO";
+// Validate Cloudinary URL or legacy local URL
+$mediaURL = "";
 
-if ($detectionResult === "Likely authentic") {
-    $resultTitle = "ORIGINAL " . $mediaType;
-    $resultMessage = "This " . strtolower($mediaType) . " is predicted to be likely authentic.";
-} elseif ($detectionResult === "Likely AI-generated") {
-    $resultTitle = "AI-GENERATED " . $mediaType;
-    $resultMessage = "This " . strtolower($mediaType) . " is predicted to be AI-generated.";
-} elseif ($detectionResult === "Inconclusive") {
-    $resultTitle = "UNCERTAIN RESULT";
-    $resultMessage = "The system could not confidently classify this " . strtolower($mediaType) . ".";
-} else {
-    $resultTitle = "ANALYSIS FAILED";
-    $resultMessage = "Unable to analyze this media. Please try again.";
+if ($filePath !== "") {
+    $parts = parse_url($filePath);
+
+    if (
+        is_array($parts) &&
+        strtolower($parts["scheme"] ?? "") === "https" &&
+        strtolower($parts["host"] ?? "") === "res.cloudinary.com"
+    ) {
+        $mediaURL = $filePath;
+    } elseif (
+        !preg_match('/^[a-z][a-z0-9+.-]*:/i', $filePath) &&
+        strpos($filePath, "\\") === false &&
+        strpos($filePath, "..") === false
+    ) {
+        $mediaURL = $filePath;
+    }
 }
 
-$aiProbability = ($probability !== null) ? (float)$probability : 0;
-$authenticity = 100 - $aiProbability;
+$isImage = (
+    $fileType === "image" ||
+    strpos($fileType, "image/") === 0
+);
+
+$isVideo = (
+    $fileType === "video" ||
+    strpos($fileType, "video/") === 0
+);
+
+if (!$isImage && !$isVideo) {
+    $isImage = false;
+    $isVideo = false;
+}
+
+$mediaType = $isImage ? "IMAGE" : "VIDEO";
+
+$detection = strtolower(trim($detectionResult));
+
+if (strpos($detection, "ai-generated") !== false) {
+    $resultTitle = "AI-GENERATED " . $mediaType;
+    $resultMessage = "This media is predicted to be AI-generated.";
+} elseif (strpos($detection, "authentic") !== false) {
+    $resultTitle = "LIKELY AUTHENTIC " . $mediaType;
+    $resultMessage = "This media is predicted to be likely authentic.";
+} elseif (strpos($detection, "inconclusive") !== false) {
+    $resultTitle = "UNCERTAIN RESULT";
+    $resultMessage = "The system could not confidently classify this media.";
+} else {
+    $resultTitle = "ANALYSIS RESULT";
+    $resultMessage = "Detection result: " . $detectionResult;
+}
+
+$aiProbability = ($probability !== null) ? (float)$probability : null;
+$authenticity = ($aiProbability !== null)
+    ? max(0, min(100, 100 - $aiProbability))
+    : null;
 
 $stmt->close();
 $conn->close();
+
+function e($value) {
+    return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8");
+}
 ?>
 
 <!DOCTYPE html>
@@ -58,9 +109,7 @@ $conn->close();
 <title>TruthLens - Detection Result</title>
 
 <style>
-* {
-    box-sizing: border-box;
-}
+* { box-sizing: border-box; }
 
 body {
     margin: 0;
@@ -79,10 +128,7 @@ body {
     text-align: center;
 }
 
-h1 {
-    color: #ffffff;
-    font-size: 28px;
-}
+h1 { font-size: 28px; }
 
 .result-title {
     color: #42d392;
@@ -96,9 +142,7 @@ h1 {
     margin: 15px 0;
 }
 
-.subtitle {
-    color: #b8c3df;
-}
+.subtitle { color: #b8c3df; }
 
 .media-preview {
     width: 100%;
@@ -131,9 +175,7 @@ h1 {
     overflow-wrap: anywhere;
 }
 
-.details p {
-    margin: 12px 0;
-}
+.details p { margin: 12px 0; }
 
 .message {
     color: #cbd5e1;
@@ -158,94 +200,83 @@ h1 {
     font-weight: bold;
 }
 
-.btn:hover {
-    background: #2dbb7b;
-}
+.btn:hover { background: #2dbb7b; }
 </style>
 </head>
 
 <body>
-
 <div class="container">
 
     <h1>TruthLens Detection Result</h1>
 
-    <h2 class="result-title">
-        <?php echo htmlspecialchars($resultTitle); ?>
-    </h2>
+    <h2 class="result-title"><?php echo e($resultTitle); ?></h2>
 
-    <div class="percentage">
-        <?php echo number_format($authenticity, 2); ?>%
-    </div>
-
-    <p class="subtitle">Authenticity Score</p>
-
-    <div class="progress">
-        <div class="progress-bar"
-             style="width: <?php echo max(0, min(100, $authenticity)); ?>%">
+    <?php if ($authenticity !== null): ?>
+        <div class="percentage">
+            <?php echo number_format($authenticity, 2); ?>%
         </div>
-    </div>
 
-    <?php if ($isImage): ?>
+        <p class="subtitle">Authenticity Score</p>
 
-        <img
-            class="media-preview"
-            src="<?php echo htmlspecialchars($filePath); ?>"
-            alt="Uploaded image">
-
+        <div class="progress">
+            <div class="progress-bar"
+                 style="width: <?php echo $authenticity; ?>%">
+            </div>
+        </div>
     <?php else: ?>
+        <p class="subtitle">Authenticity score not available.</p>
+    <?php endif; ?>
 
-        <video class="media-preview" controls>
-            <source
-                src="<?php echo htmlspecialchars($filePath); ?>"
-                type="<?php echo htmlspecialchars($fileType); ?>">
+    <?php if ($mediaURL !== "" && $isImage): ?>
+
+        <img class="media-preview"
+             src="<?php echo e($mediaURL); ?>"
+             alt="Uploaded image">
+
+    <?php elseif ($mediaURL !== "" && $isVideo): ?>
+
+        <video class="media-preview" controls preload="metadata">
+            <source src="<?php echo e($mediaURL); ?>">
             Your browser does not support video playback.
         </video>
 
+    <?php else: ?>
+
+        <p class="note">Media preview is unavailable.</p>
+
     <?php endif; ?>
 
-    <p class="message">
-        <?php echo htmlspecialchars($resultMessage); ?>
-    </p>
+    <p class="message"><?php echo e($resultMessage); ?></p>
 
     <p class="note">
         This percentage is a model prediction, not a guarantee of authenticity.
     </p>
 
     <div class="details">
-
         <h3>Media Details</h3>
 
-        <p><strong>File Name:</strong>
-            <?php echo htmlspecialchars($fileName); ?>
-        </p>
+        <p><strong>File Name:</strong> <?php echo e($fileName); ?></p>
 
-        <p><strong>File Type:</strong>
-            <?php echo htmlspecialchars($fileType); ?>
-        </p>
+        <p><strong>File Type:</strong> <?php echo e($fileType); ?></p>
 
-        <p><strong>Detection Result:</strong>
-            <?php echo htmlspecialchars($detectionResult); ?>
-        </p>
+        <p><strong>Detection Result:</strong> <?php echo e($detectionResult); ?></p>
 
         <p><strong>AI Probability:</strong>
             <?php
-            echo $probability !== null
+            echo $aiProbability !== null
                 ? number_format($aiProbability, 2) . "%"
                 : "Not available";
             ?>
         </p>
 
         <p><strong>Upload Date:</strong>
-            <?php echo htmlspecialchars($media["upload_date"] ?? "Not available"); ?>
+            <?php echo e($media["upload_date"] ?? "Not available"); ?>
         </p>
-
     </div>
 
     <a href="index.php" class="btn">Upload Another Media</a>
-    <a href="history.php" class="btn">View History</a>
+    <a href="admin.php" class="btn">Back to Admin</a>
 
 </div>
-
 </body>
 </html>
