@@ -33,18 +33,16 @@ a {
     z-index: 100;
 }
 
-/* UPDATED LOGO CSS */
+/* NAVBAR TEXT LOGO */
 .logo {
-    display: flex;
-    align-items: center;
+    font-size: 23px;
+    font-weight: 800;
+    color: white;
     text-decoration: none;
 }
 
-.logo img {
-    width: 155px;
-    height: 48px;
-    object-fit: contain;
-    display: block;
+.logo span {
+    color: var(--cyan, #37c8ff);
 }
 
 nav {
@@ -392,12 +390,6 @@ footer p {
     .nav-btn {
         padding: 10px 13px;
         font-size: 12px;
-    }
-
-    /* MOBILE LOGO */
-    .logo img {
-        width: 125px;
-        height: 42px;
     }
 
     .scan-card {
