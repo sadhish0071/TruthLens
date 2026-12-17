@@ -1552,7 +1552,9 @@ footer{text-align:center;color:var(--muted);padding:35px 0}
 
 <header>
 <div class="wrap nav">
-<a class="logo" href="<?=e(basename(__FILE__))?>">Truth<span>Lens.</span></a>
+<a class="logo" href="<?=e(basename(__FILE__))?>">
+    <img src="truthlens-logo.png" alt="TruthLens Logo">
+</a>
 
 <nav class="navlinks">
 <a href="<?=e(basename(__FILE__))?>">Home</a>
