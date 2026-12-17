@@ -483,7 +483,7 @@ $s->bind_param("i",$uid);$s->execute();$rows=$s->get_result(); ?>
 
 <?php elseif($page==="admin" && admin_ok()): ?>
 <?php
-$counts=$conn->query("SELECT COUNT(*) total, SUM(file_type='image') images, SUM(file_type='video') videos, SUM(detection_result LIKE 'AI-generated%' OR detection_result LIKE 'AI %') ai, SUM(detection_result LIKE 'Original%') authentic, SUM(detection_result LIKE 'Inconclusive%') inconclusive FROM media")->fetch_assoc();
+$countQuery = $conn->query("     SELECT         COUNT(*) AS total,         SUM(file_type='image') AS images,         SUM(file_type='video') AS videos,         SUM(detection_result LIKE 'AI-generated%' OR detection_result LIKE 'AI %') AS ai,         SUM(detection_result LIKE 'Original%') AS authentic,         SUM(detection_result LIKE 'Inconclusive%') AS inconclusive     FROM media ");  if ($countQuery === false) {     error_log("TruthLens Admin Count Query Error: " . $conn->error);     die("Admin Dashboard Database Error: " . e($conn->error)); }  $counts = $countQuery->fetch_assoc();
 $search=trim($_GET["search"]??"");$type=$_GET["type"]??"";$res=$_GET["result"]??"";
 $dateFrom=trim($_GET["date_from"]??"");$dateTo=trim($_GET["date_to"]??"");
 $per=10;$p=max(1,(int)($_GET["p"]??1));$where=" WHERE 1=1";$bt="";$bp=[];
