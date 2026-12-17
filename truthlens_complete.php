@@ -13,7 +13,7 @@ if (session_status() !== PHP_SESSION_ACTIVE) session_start();
 require_once __DIR__ . "/db.php";
 $conn->set_charset("utf8mb4");
 
-const TL_PYTHON = "C:\\xampp\\htdocs\\truthlens\\ai_env313\\Scripts\\python.exe";
+const TL_PYTHON = "/opt/truthlens-venv/bin/python";
 const TL_MAX = 524288000;
 const TL_UPLOADS = __DIR__ . "/uploads/";
 
