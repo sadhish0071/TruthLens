@@ -159,6 +159,49 @@ $maintenance=get_setting($conn,"maintenance_mode","0")==="1";
 $action=$_GET["action"]??"";
 $page=$_GET["page"]??"";
 
+/* Serve uploaded media through this PHP file (works when static uploads URLs return 404). */
+if ($action === "view_media") {
+    $mediaId = max(0, (int)($_GET["id"] ?? 0));
+    if ($mediaId < 1) { http_response_code(404); exit("Media not found."); }
+
+    $mediaStmt = $conn->prepare("SELECT file_path, file_name, user_id FROM media WHERE id=? LIMIT 1");
+    if (!$mediaStmt) { http_response_code(500); exit("Unable to load media record."); }
+    $mediaStmt->bind_param("i", $mediaId);
+    $mediaStmt->execute();
+    $mediaRow = $mediaStmt->get_result()->fetch_assoc();
+    $mediaStmt->close();
+
+    if (!$mediaRow || (!admin_ok() && (!user_ok() || (int)$mediaRow["user_id"] !== (int)$_SESSION["tl_user_id"]))) {
+        http_response_code(404); exit("Media not found.");
+    }
+
+    $stored = str_replace("\\", "/", (string)$mediaRow["file_path"]);
+    $stored = ltrim($stored, "/");
+    if (strpos($stored, "uploads/") !== 0) { http_response_code(404); exit("Media not found."); }
+    $base = realpath(TL_UPLOADS);
+    $file = realpath(__DIR__ . "/" . $stored);
+    if (!$base || !$file || strpos($file, $base . DIRECTORY_SEPARATOR) !== 0 || !is_file($file)) {
+        http_response_code(404); exit("Uploaded file is missing from server storage.");
+    }
+
+    $mime = "application/octet-stream";
+    if (class_exists("finfo")) {
+        $fi = new finfo(FILEINFO_MIME_TYPE);
+        $detected = $fi->file($file);
+        if (is_string($detected) && $detected !== "") $mime = $detected;
+    }
+    $allowedInline = ["image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/webm"];
+    if (!in_array($mime, $allowedInline, true)) $mime = "application/octet-stream";
+
+    header("Content-Type: " . $mime);
+    header("Content-Length: " . filesize($file));
+    header("Content-Disposition: inline; filename*=UTF-8''" . rawurlencode(basename((string)$mediaRow["file_name"])));
+    header("X-Content-Type-Options: nosniff");
+    header("Cache-Control: private, max-age=300");
+    readfile($file);
+    exit;
+}
+
 /* Upload and analyse: media type is detected automatically from MIME type. */
 if($_SERVER["REQUEST_METHOD"]==="POST" && $action==="upload"){
     if(!user_ok()) reply(["success"=>false,"message"=>"Please login before uploading."],401);
@@ -477,7 +520,7 @@ $s->bind_param("i",$uid);$s->execute();$rows=$s->get_result(); ?>
 <?php while($r=$rows->fetch_assoc()): ?><tr>
 <td><?=e(ucfirst($r["file_type"]))?></td><td><?=e($r["file_name"])?></td><td><?=e($r["detection_result"])?></td>
 <td><?= $r["ai_probability"]===null?"N/A":e($r["ai_probability"])."%" ?></td><td><?=e($r["upload_date"])?></td>
-<td><a href="<?=e($r["file_path"])?>" target="_blank" rel="noopener">View media</a></td></tr><?php endwhile; ?>
+<td><a href="?action=view_media&amp;id=<?=e($r["id"])?>" target="_blank" rel="noopener">View media</a></td></tr><?php endwhile; ?>
 </table></div><?php $s->close(); endif; ?>
 <p><a class="btn secondary" href="<?=e(basename(__FILE__))?>">Back to Home</a></p></section>
 
@@ -515,7 +558,7 @@ $detailStmt->close();
 <p><strong>Detection result:</strong> <?=e($detail["detection_result"] ?? "")?></p>
 <p><strong>AI probability:</strong> <?=($detail["ai_probability"] === null ? "N/A" : e($detail["ai_probability"])."%")?></p>
 <p><strong>Upload date:</strong> <?=e($detail["upload_date"] ?? "")?></p>
-<?php $detailKind=tl_media_kind($detail); $detailUrl=tl_media_url($detail["file_path"] ?? ""); ?>
+<?php $detailKind=tl_media_kind($detail); $detailUrl="?action=view_media&id=" . (int)$rid; ?>
 <?php if ($detailUrl && $detailKind === "image"): ?><img src="<?=e($detailUrl)?>" class="preview" alt="Uploaded media">
 <?php elseif ($detailUrl && $detailKind === "video"): ?><video class="preview" controls preload="metadata"><source src="<?=e($detailUrl)?>"></video>
 <?php else: ?><p class="muted">Preview is unavailable for this record.</p><?php endif; ?>
@@ -562,7 +605,7 @@ $bt2=$bt."ii";$bp2=$bp;$bp2[]=$per;$bp2[]=$offset;$q->bind_param($bt2,...$bp2);$
 <div class="field"><label>Detection</label><select name="result"><option value="">All</option><?php foreach(["AI-generated Image","Original Image","Inconclusive Image","AI-generated Video","Original Video","Inconclusive Video","AI Image","AI Video","Inconclusive","Analysis Failed"] as $v): ?><option value="<?=e($v)?>" <?=$res===$v?"selected":""?>><?=e($v)?></option><?php endforeach; ?></select></div>
 <div class="field"><label>&nbsp;</label><button>Apply Filter</button></div></form>
 <div class="tablewrap"><table><tr><th>ID</th><th>Preview</th><th>File Name</th><th>Type</th><th>Result</th><th>AI %</th><th>Date</th><th>Actions</th></tr>
-<?php while($r=$records->fetch_assoc()): $mediaUrl=tl_media_url($r["file_path"]??""); $mediaKind=tl_media_kind($r); ?><tr>
+<?php while($r=$records->fetch_assoc()): $mediaUrl="?action=view_media&id=" . (int)$r["id"]; $mediaKind=tl_media_kind($r); ?><tr>
 <td><?=e($r["id"])?></td>
 <td><?php if($mediaUrl && $mediaKind==="image"): ?><a href="<?=e($mediaUrl)?>" target="_blank" rel="noopener"><img src="<?=e($mediaUrl)?>" alt="Preview" style="width:100px;height:85px;object-fit:cover;border-radius:9px;border:1px solid #40506d" loading="lazy"></a><?php elseif($mediaUrl && $mediaKind==="video"): ?><video style="width:100px;height:85px;object-fit:cover;border-radius:9px" muted preload="metadata"><source src="<?=e($mediaUrl)?>"></video><?php else: ?><span class="muted">No preview</span><?php endif; ?></td>
 <td><?=e($r["file_name"])?><br><?php if($mediaUrl): ?><a href="<?=e($mediaUrl)?>" target="_blank" rel="noopener">View Media</a><?php endif; ?></td>
