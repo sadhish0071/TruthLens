@@ -33,21 +33,18 @@ a {
     z-index: 100;
 }
 
+/* UPDATED LOGO CSS */
 .logo {
-    font-size: 25px;
-    font-weight: 800;
+    display: flex;
+    align-items: center;
+    text-decoration: none;
 }
 
-.logo span:last-child {
-    color: #8b78ff;
-}
-
-.logo-icon {
-    display: inline-flex;
-    background: linear-gradient(135deg,#7c5cff,#21c8ff);
-    padding: 7px 12px;
-    border-radius: 10px;
-    margin-right: 6px;
+.logo img {
+    width: 155px;
+    height: 48px;
+    object-fit: contain;
+    display: block;
 }
 
 nav {
@@ -397,8 +394,10 @@ footer p {
         font-size: 12px;
     }
 
-    .logo {
-        font-size: 21px;
+    /* MOBILE LOGO */
+    .logo img {
+        width: 125px;
+        height: 42px;
     }
 
     .scan-card {
