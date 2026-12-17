@@ -1,7 +1,27 @@
+
 <?php
+ini_set("session.use_strict_mode", "1");
+session_start();
+
 require_once "db.php";
 
-// Accept media ID from admin dashboard
+// Check login sessions
+$isAdmin = (
+    isset($_SESSION["truthlens_admin"]) &&
+    $_SESSION["truthlens_admin"] === true
+);
+
+$userId = isset($_SESSION["user_id"])
+    ? (int)$_SESSION["user_id"]
+    : 0;
+
+// Allow only logged-in users or admins
+if (!$isAdmin && $userId <= 0) {
+    header("Location: login.php");
+    exit;
+}
+
+// Validate media ID
 $id = filter_input(INPUT_GET, "id", FILTER_VALIDATE_INT);
 
 if (!$id || $id <= 0) {
@@ -9,10 +29,13 @@ if (!$id || $id <= 0) {
     die("Invalid media request!");
 }
 
-// Fetch media record
-$stmt = $conn->prepare("SELECT * FROM media WHERE id = ? LIMIT 1");
+// Fetch media
+$stmt = $conn->prepare(
+    "SELECT * FROM media WHERE id = ? LIMIT 1"
+);
 
 if (!$stmt) {
+    http_response_code(500);
     die("Database query error.");
 }
 
@@ -28,16 +51,27 @@ if (!$queryResult || $queryResult->num_rows === 0) {
 
 $media = $queryResult->fetch_assoc();
 
+// IMPORTANT: Ownership verification
+$mediaUserId = (int)($media["user_id"] ?? 0);
+
+if (!$isAdmin && $mediaUserId !== $userId) {
+    http_response_code(403);
+    die("Access denied! You cannot view another user's result.");
+}
+
+// Media information
 $fileName = $media["file_name"] ?? "";
 $fileType = strtolower($media["file_type"] ?? "");
 $filePath = trim($media["file_path"] ?? "");
+
 $detectionResult = $media["detection_result"] ?? "Inconclusive";
 $probability = $media["ai_probability"] ?? null;
 
-// Validate Cloudinary URL or legacy local URL
+// Validate media URL
 $mediaURL = "";
 
 if ($filePath !== "") {
+
     $parts = parse_url($filePath);
 
     if (
@@ -46,6 +80,7 @@ if ($filePath !== "") {
         strtolower($parts["host"] ?? "") === "res.cloudinary.com"
     ) {
         $mediaURL = $filePath;
+
     } elseif (
         !preg_match('/^[a-z][a-z0-9+.-]*:/i', $filePath) &&
         strpos($filePath, "\\") === false &&
@@ -55,6 +90,7 @@ if ($filePath !== "") {
     }
 }
 
+// Identify media type
 $isImage = (
     $fileType === "image" ||
     strpos($fileType, "image/") === 0
@@ -65,30 +101,37 @@ $isVideo = (
     strpos($fileType, "video/") === 0
 );
 
-if (!$isImage && !$isVideo) {
-    $isImage = false;
-    $isVideo = false;
-}
+$mediaType = $isImage ? "IMAGE" : ($isVideo ? "VIDEO" : "MEDIA");
 
-$mediaType = $isImage ? "IMAGE" : "VIDEO";
-
+// Detection result
 $detection = strtolower(trim($detectionResult));
 
 if (strpos($detection, "ai-generated") !== false) {
+
     $resultTitle = "AI-GENERATED " . $mediaType;
     $resultMessage = "This media is predicted to be AI-generated.";
+
 } elseif (strpos($detection, "authentic") !== false) {
+
     $resultTitle = "LIKELY AUTHENTIC " . $mediaType;
     $resultMessage = "This media is predicted to be likely authentic.";
+
 } elseif (strpos($detection, "inconclusive") !== false) {
+
     $resultTitle = "UNCERTAIN RESULT";
     $resultMessage = "The system could not confidently classify this media.";
+
 } else {
+
     $resultTitle = "ANALYSIS RESULT";
     $resultMessage = "Detection result: " . $detectionResult;
 }
 
-$aiProbability = ($probability !== null) ? (float)$probability : null;
+// Probability
+$aiProbability = ($probability !== null)
+    ? (float)$probability
+    : null;
+
 $authenticity = ($aiProbability !== null)
     ? max(0, min(100, 100 - $aiProbability))
     : null;
@@ -97,7 +140,11 @@ $stmt->close();
 $conn->close();
 
 function e($value) {
-    return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8");
+    return htmlspecialchars(
+        (string)$value,
+        ENT_QUOTES,
+        "UTF-8"
+    );
 }
 ?>
 
@@ -106,10 +153,13 @@ function e($value) {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
 <title>TruthLens - Detection Result</title>
 
 <style>
-* { box-sizing: border-box; }
+* {
+    box-sizing: border-box;
+}
 
 body {
     margin: 0;
@@ -128,7 +178,9 @@ body {
     text-align: center;
 }
 
-h1 { font-size: 28px; }
+h1 {
+    font-size: 28px;
+}
 
 .result-title {
     color: #42d392;
@@ -142,7 +194,9 @@ h1 { font-size: 28px; }
     margin: 15px 0;
 }
 
-.subtitle { color: #b8c3df; }
+.subtitle {
+    color: #b8c3df;
+}
 
 .media-preview {
     width: 100%;
@@ -175,7 +229,9 @@ h1 { font-size: 28px; }
     overflow-wrap: anywhere;
 }
 
-.details p { margin: 12px 0; }
+.details p {
+    margin: 12px 0;
+}
 
 .message {
     color: #cbd5e1;
@@ -200,18 +256,24 @@ h1 { font-size: 28px; }
     font-weight: bold;
 }
 
-.btn:hover { background: #2dbb7b; }
+.btn:hover {
+    background: #2dbb7b;
+}
 </style>
 </head>
 
 <body>
+
 <div class="container">
 
     <h1>TruthLens Detection Result</h1>
 
-    <h2 class="result-title"><?php echo e($resultTitle); ?></h2>
+    <h2 class="result-title">
+        <?php echo e($resultTitle); ?>
+    </h2>
 
     <?php if ($authenticity !== null): ?>
+
         <div class="percentage">
             <?php echo number_format($authenticity, 2); ?>%
         </div>
@@ -223,8 +285,13 @@ h1 { font-size: 28px; }
                  style="width: <?php echo $authenticity; ?>%">
             </div>
         </div>
+
     <?php else: ?>
-        <p class="subtitle">Authenticity score not available.</p>
+
+        <p class="subtitle">
+            Authenticity score not available.
+        </p>
+
     <?php endif; ?>
 
     <?php if ($mediaURL !== "" && $isImage): ?>
@@ -235,33 +302,55 @@ h1 { font-size: 28px; }
 
     <?php elseif ($mediaURL !== "" && $isVideo): ?>
 
-        <video class="media-preview" controls preload="metadata">
+        <video class="media-preview"
+               controls
+               preload="metadata">
+
             <source src="<?php echo e($mediaURL); ?>">
+
             Your browser does not support video playback.
+
         </video>
 
     <?php else: ?>
 
-        <p class="note">Media preview is unavailable.</p>
+        <p class="note">
+            Media preview is unavailable.
+        </p>
 
     <?php endif; ?>
 
-    <p class="message"><?php echo e($resultMessage); ?></p>
+    <p class="message">
+        <?php echo e($resultMessage); ?>
+    </p>
 
     <p class="note">
-        This percentage is a model prediction, not a guarantee of authenticity.
+        This percentage is a model prediction,
+        not a guarantee of authenticity.
     </p>
 
     <div class="details">
+
         <h3>Media Details</h3>
 
-        <p><strong>File Name:</strong> <?php echo e($fileName); ?></p>
+        <p>
+            <strong>File Name:</strong>
+            <?php echo e($fileName); ?>
+        </p>
 
-        <p><strong>File Type:</strong> <?php echo e($fileType); ?></p>
+        <p>
+            <strong>File Type:</strong>
+            <?php echo e($fileType); ?>
+        </p>
 
-        <p><strong>Detection Result:</strong> <?php echo e($detectionResult); ?></p>
+        <p>
+            <strong>Detection Result:</strong>
+            <?php echo e($detectionResult); ?>
+        </p>
 
-        <p><strong>AI Probability:</strong>
+        <p>
+            <strong>AI Probability:</strong>
+
             <?php
             echo $aiProbability !== null
                 ? number_format($aiProbability, 2) . "%"
@@ -269,14 +358,32 @@ h1 { font-size: 28px; }
             ?>
         </p>
 
-        <p><strong>Upload Date:</strong>
+        <p>
+            <strong>Upload Date:</strong>
             <?php echo e($media["upload_date"] ?? "Not available"); ?>
         </p>
+
     </div>
 
-    <a href="index.php" class="btn">Upload Another Media</a>
-    <a href="admin.php" class="btn">Back to Admin</a>
+    <?php if ($isAdmin): ?>
+
+        <a href="admin.php" class="btn">
+            Back to Admin
+        </a>
+
+    <?php else: ?>
+
+        <a href="history.php" class="btn">
+            Back to History
+        </a>
+
+    <?php endif; ?>
+
+    <a href="index.php" class="btn">
+        Home
+    </a>
 
 </div>
+
 </body>
 </html>
