@@ -1,26 +1,37 @@
-# Database credentials
-db.php
 
-# Python virtual environment
-ai_env313/
-venv/
-__pycache__/
-*.pyc
-
-# Uploaded media files
-uploads/*
-!uploads/.gitkeep
-
-# Backup and temporary files
-*.log
-*.bak
-*.zip
-*.sql
-
-# Secret configuration
+# Database secrets
+db.local.php
 .env
 .env.*
 
-# Windows files
+# Python virtual environments
+ai_env313/
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Uploaded user media
+uploads/*
+!uploads/.gitkeep
+
+# Temporary files
+*.log
+*.tmp
+*.bak
+
+# IDE and system files
+.vscode/
+.idea/
+.DS_Store
 Thumbs.db
-desktop.ini
+
+# Database backups
+*.sql
+*.sql.gz
+
+# Private keys and certificates
+*.key

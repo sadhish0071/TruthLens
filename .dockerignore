@@ -1,0 +1,7 @@
+
+db.local.php
+ai_env313/
+.git/
+uploads/*
+__pycache__/
+*.pyc
