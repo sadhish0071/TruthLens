@@ -9,8 +9,9 @@ RUN apt-get update && apt-get install -y \
     libglib2.0-0 \
     libgomp1 \
     libzip-dev \
+    libcurl4-openssl-dev \
     ca-certificates \
-    && docker-php-ext-install mysqli zip \
+    && docker-php-ext-install mysqli zip curl \
     && rm -rf /var/lib/apt/lists/*
 
 # PHP upload configuration
