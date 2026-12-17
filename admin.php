@@ -1,11 +1,10 @@
 <?php
-
 ini_set("session.use_strict_mode", "1");
 
 if (session_status() === PHP_SESSION_NONE) {
     session_set_cookie_params([
         "httponly" => true,
-        "secure" => false,
+        "secure" => true,
         "samesite" => "Strict"
     ]);
     session_start();
@@ -13,7 +12,6 @@ if (session_status() === PHP_SESSION_NONE) {
 
 require_once "db.php";
 
-// Admin login protection
 if (
     !isset($_SESSION["truthlens_admin"]) ||
     $_SESSION["truthlens_admin"] !== true
@@ -35,7 +33,6 @@ if (
 
 $_SESSION["last_activity"] = time();
 
-// Session ID regeneration
 if (!isset($_SESSION["created_at"])) {
     $_SESSION["created_at"] = time();
 } elseif (time() - $_SESSION["created_at"] > 900) {
@@ -43,7 +40,6 @@ if (!isset($_SESSION["created_at"])) {
     $_SESSION["created_at"] = time();
 }
 
-// CSRF token
 if (empty($_SESSION["csrf_token"])) {
     $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
 }
@@ -52,6 +48,31 @@ $csrfToken = $_SESSION["csrf_token"];
 
 function e($value) {
     return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8");
+}
+
+// Cloudinary and legacy local media URL
+function getMediaUrl($row) {
+    $path = trim($row["file_path"] ?? "");
+
+    if ($path !== "") {
+        $parts = parse_url($path);
+
+        if (
+            is_array($parts) &&
+            strtolower($parts["scheme"] ?? "") === "https" &&
+            strtolower($parts["host"] ?? "") === "res.cloudinary.com"
+        ) {
+            return $path;
+        }
+    }
+
+    $fileName = basename($row["file_name"] ?? "");
+
+    if ($fileName !== "") {
+        return "uploads/" . rawurlencode($fileName);
+    }
+
+    return "";
 }
 
 // Filters
@@ -83,7 +104,6 @@ if ($startDate && $endDate && $startDate > $endDate) {
     $endDate = "";
 }
 
-// Build SQL filters
 $where = [];
 $params = [];
 $types = "";
@@ -95,27 +115,17 @@ if ($search !== "") {
 }
 
 if ($type === "image") {
-    $where[] = "file_type LIKE ?";
-    $params[] = "image/%";
-    $types .= "s";
+    $where[] = "(file_type = 'image' OR file_type LIKE 'image/%')";
 } elseif ($type === "video") {
-    $where[] = "file_type LIKE ?";
-    $params[] = "video/%";
-    $types .= "s";
+    $where[] = "(file_type = 'video' OR file_type LIKE 'video/%')";
 }
 
 if ($resultFilter === "ai") {
-    $where[] = "LOWER(detection_result) LIKE ?";
-    $params[] = "%ai-generated%";
-    $types .= "s";
+    $where[] = "LOWER(detection_result) LIKE '%ai-generated%'";
 } elseif ($resultFilter === "authentic") {
-    $where[] = "LOWER(detection_result) LIKE ?";
-    $params[] = "%authentic%";
-    $types .= "s";
+    $where[] = "LOWER(detection_result) LIKE '%authentic%'";
 } elseif ($resultFilter === "inconclusive") {
-    $where[] = "LOWER(detection_result) LIKE ?";
-    $params[] = "%inconclusive%";
-    $types .= "s";
+    $where[] = "LOWER(detection_result) LIKE '%inconclusive%'";
 }
 
 if ($startDate !== "") {
@@ -130,13 +140,9 @@ if ($endDate !== "") {
     $types .= "s";
 }
 
-$whereSQL = count($where)
-    ? " WHERE " . implode(" AND ", $where)
-    : "";
+$whereSQL = count($where) ? " WHERE " . implode(" AND ", $where) : "";
 
-// Prepared statement helper
 function prepareAndBind($conn, $sql, $types = "", $params = []) {
-
     $stmt = $conn->prepare($sql);
 
     if (!$stmt) {
@@ -144,7 +150,6 @@ function prepareAndBind($conn, $sql, $types = "", $params = []) {
     }
 
     if ($types !== "" && count($params) > 0) {
-
         $bindParams = [$types];
 
         foreach ($params as $key => $value) {
@@ -161,9 +166,7 @@ function prepareAndBind($conn, $sql, $types = "", $params = []) {
     return $stmt;
 }
 
-// Statistics
 function getCount($conn, $sql) {
-
     $result = $conn->query($sql);
 
     if (!$result) {
@@ -171,90 +174,62 @@ function getCount($conn, $sql) {
     }
 
     $row = $result->fetch_assoc();
-
     return (int)($row["total"] ?? 0);
 }
 
-$totalUploads = getCount(
-    $conn,
-    "SELECT COUNT(*) AS total FROM media"
-);
+// Statistics
+$totalUploads = getCount($conn,
+    "SELECT COUNT(*) AS total FROM media");
 
-$totalImages = getCount(
-    $conn,
-    "SELECT COUNT(*) AS total FROM media WHERE file_type LIKE 'image/%'"
-);
+$totalImages = getCount($conn,
+    "SELECT COUNT(*) AS total FROM media WHERE file_type = 'image' OR file_type LIKE 'image/%'");
 
-$totalVideos = getCount(
-    $conn,
-    "SELECT COUNT(*) AS total FROM media WHERE file_type LIKE 'video/%'"
-);
+$totalVideos = getCount($conn,
+    "SELECT COUNT(*) AS total FROM media WHERE file_type = 'video' OR file_type LIKE 'video/%'");
 
-$totalAI = getCount(
-    $conn,
-    "SELECT COUNT(*) AS total FROM media WHERE LOWER(detection_result) LIKE '%ai-generated%'"
-);
+$totalAI = getCount($conn,
+    "SELECT COUNT(*) AS total FROM media WHERE LOWER(detection_result) LIKE '%ai-generated%'");
 
-$totalAuthentic = getCount(
-    $conn,
-    "SELECT COUNT(*) AS total FROM media WHERE LOWER(detection_result) LIKE '%authentic%'"
-);
+$totalAuthentic = getCount($conn,
+    "SELECT COUNT(*) AS total FROM media WHERE LOWER(detection_result) LIKE '%authentic%'");
 
-$totalInconclusive = getCount(
-    $conn,
-    "SELECT COUNT(*) AS total FROM media WHERE LOWER(detection_result) LIKE '%inconclusive%'"
-);
+$totalInconclusive = getCount($conn,
+    "SELECT COUNT(*) AS total FROM media WHERE LOWER(detection_result) LIKE '%inconclusive%'");
 
 // Pagination
 $perPage = 10;
-
 $page = filter_input(INPUT_GET, "page", FILTER_VALIDATE_INT);
 $page = ($page && $page > 0) ? $page : 1;
 
-// Count filtered records
-$countSQL = "SELECT COUNT(*) AS total FROM media" . $whereSQL;
-
 $countStmt = prepareAndBind(
     $conn,
-    $countSQL,
+    "SELECT COUNT(*) AS total FROM media" . $whereSQL,
     $types,
     $params
 );
 
 $countResult = $countStmt->get_result();
 $totalFiltered = (int)$countResult->fetch_assoc()["total"];
-
 $countStmt->close();
 
 $totalPages = max(1, (int)ceil($totalFiltered / $perPage));
-
-if ($page > $totalPages) {
-    $page = $totalPages;
-}
-
+$page = min($page, $totalPages);
 $offset = ($page - 1) * $perPage;
-
-// Fetch records
-$dataSQL = "SELECT * FROM media" .
-           $whereSQL .
-           " ORDER BY id DESC LIMIT ? OFFSET ?";
 
 $dataTypes = $types . "ii";
 $dataParams = $params;
-
 $dataParams[] = $perPage;
 $dataParams[] = $offset;
 
 $dataStmt = prepareAndBind(
     $conn,
-    $dataSQL,
+    "SELECT * FROM media" . $whereSQL . " ORDER BY id DESC LIMIT ? OFFSET ?",
     $dataTypes,
     $dataParams
 );
 
 $mediaResult = $dataStmt->get_result();
 
-// Export URLs
 $exportParams = [
     "search" => $search,
     "type" => $type,
@@ -264,37 +239,25 @@ $exportParams = [
 ];
 
 $exportQuery = http_build_query($exportParams);
-
 $csvURL = "admin_export.php?" . $exportQuery;
 $pdfURL = "admin_export_pdf.php?" . $exportQuery;
 
-// Pagination URL
 function pageURL($pageNumber, $params) {
     $params["page"] = $pageNumber;
     return "admin.php?" . http_build_query($params);
 }
-
 ?>
 
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
-
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
 <title>TruthLens Admin Dashboard</title>
-
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 
 <style>
-
-* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-}
+* { box-sizing: border-box; margin: 0; padding: 0; }
 
 body {
     font-family: Arial, sans-serif;
@@ -303,10 +266,7 @@ body {
     padding: 25px;
 }
 
-.container {
-    max-width: 1400px;
-    margin: auto;
-}
+.container { max-width: 1400px; margin: auto; }
 
 header {
     display: flex;
@@ -317,21 +277,12 @@ header {
     margin-bottom: 30px;
 }
 
-h1 {
-    color: #38bdf8;
-}
+h1 { color: #38bdf8; }
+h2 { margin-bottom: 18px; }
 
-h2 {
-    margin-bottom: 18px;
-    color: #e2e8f0;
-}
+.subtitle { color: #94a3b8; margin-top: 7px; }
 
-.subtitle {
-    color: #94a3b8;
-    margin-top: 7px;
-}
-
-.actions {
+.actions, .filters, .pagination {
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
@@ -339,7 +290,7 @@ h2 {
 
 .btn {
     display: inline-block;
-    padding: 10px 15px;
+    padding: 10px 14px;
     border: none;
     border-radius: 7px;
     text-decoration: none;
@@ -348,33 +299,18 @@ h2 {
     font-weight: bold;
 }
 
-.btn-blue {
-    background: #0284c7;
-    color: white;
-}
+.btn-blue { background: #0284c7; color: white; }
+.btn-green { background: #059669; color: white; }
+.btn-red { background: #dc2626; color: white; }
+.btn-purple { background: #7c3aed; color: white; }
+.btn-gray { background: #475569; color: white; }
 
-.btn-green {
-    background: #059669;
-    color: white;
-}
-
-.btn-red {
-    background: #dc2626;
-    color: white;
-}
-
-.btn-purple {
-    background: #7c3aed;
-    color: white;
-}
-
-.btn-gray {
-    background: #475569;
-    color: white;
-}
-
-.btn:hover {
-    opacity: 0.85;
+.section, .stat-card {
+    background: #1e293b;
+    padding: 22px;
+    border-radius: 12px;
+    margin-bottom: 25px;
+    border: 1px solid #334155;
 }
 
 .stats {
@@ -384,43 +320,10 @@ h2 {
     margin-bottom: 30px;
 }
 
-.stat-card {
-    background: #1e293b;
-    padding: 22px;
-    border-radius: 12px;
-    border: 1px solid #334155;
-}
+.stat-card p { color: #94a3b8; margin-bottom: 12px; }
+.stat-card h2 { font-size: 30px; color: #38bdf8; margin: 0; }
 
-.stat-card p {
-    color: #94a3b8;
-    margin-bottom: 12px;
-}
-
-.stat-card h2 {
-    font-size: 30px;
-    margin: 0;
-    color: #38bdf8;
-}
-
-.section {
-    background: #1e293b;
-    padding: 22px;
-    border-radius: 12px;
-    margin-bottom: 25px;
-    border: 1px solid #334155;
-}
-
-.chart-container {
-    max-width: 650px;
-    height: 300px;
-}
-
-.filters {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin-bottom: 20px;
-}
+.chart-container { max-width: 650px; height: 300px; }
 
 input, select {
     background: #0f172a;
@@ -430,18 +333,14 @@ input, select {
     border-radius: 6px;
 }
 
-input[type="text"] {
-    min-width: 200px;
-}
+input[type="text"] { min-width: 200px; }
+
+.table-wrap { overflow-x: auto; }
 
 table {
     width: 100%;
     border-collapse: collapse;
     min-width: 900px;
-}
-
-.table-wrap {
-    overflow-x: auto;
 }
 
 th, td {
@@ -451,14 +350,7 @@ th, td {
     vertical-align: middle;
 }
 
-th {
-    background: #334155;
-    color: #38bdf8;
-}
-
-td {
-    color: #e2e8f0;
-}
+th { background: #334155; color: #38bdf8; }
 
 .preview {
     width: 100px;
@@ -467,34 +359,14 @@ td {
     border-radius: 6px;
 }
 
-video.preview {
-    background: #000;
-}
+video.preview { background: black; }
 
-.result-ai {
-    color: #f87171;
-    font-weight: bold;
-}
+.result-ai { color: #f87171; font-weight: bold; }
+.result-authentic { color: #4ade80; font-weight: bold; }
+.result-inconclusive { color: #facc15; font-weight: bold; }
 
-.result-authentic {
-    color: #4ade80;
-    font-weight: bold;
-}
-
-.result-inconclusive {
-    color: #facc15;
-    font-weight: bold;
-}
-
-.pagination {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 22px;
-}
-
-.pagination a,
-.pagination span {
+.pagination { margin-top: 22px; }
+.pagination a, .pagination span {
     padding: 9px 13px;
     background: #334155;
     color: white;
@@ -502,627 +374,272 @@ video.preview {
     border-radius: 5px;
 }
 
-.pagination .active {
-    background: #0284c7;
-}
-
-.pagination .disabled {
-    opacity: 0.4;
-}
-
-.empty {
-    text-align: center;
-    padding: 30px;
-    color: #94a3b8;
-}
+.pagination .active { background: #0284c7; }
+.pagination .disabled { opacity: 0.4; }
+.empty { text-align: center; padding: 30px; color: #94a3b8; }
 
 @media(max-width: 600px) {
-
-    body {
-        padding: 12px;
-    }
-
-    .section {
-        padding: 14px;
-    }
-
-    header {
-        align-items: flex-start;
-    }
-
+    body { padding: 12px; }
+    .section, .stat-card { padding: 14px; }
 }
-
 </style>
-
 </head>
 
 <body>
-
 <div class="container">
 
 <header>
-
     <div>
         <h1>TruthLens Admin</h1>
-        <p class="subtitle">
-            Admin Dashboard & Media Management
-        </p>
+        <p class="subtitle">Admin Dashboard & Media Management</p>
     </div>
 
-    <!-- Admin Navigation -->
     <div class="actions">
-
-        <a href="index.php" class="btn btn-blue">
-            Home
-        </a>
-
-        <a href="history.php" class="btn btn-gray">
-            Upload History
-        </a>
-
-        <a href="admin_settings.php" class="btn btn-purple">
-            Admin Settings
-        </a>
-
-        <a href="admin_change_password.php" class="btn btn-green">
-            Change Password
-        </a>
-
-        <a href="system_status.php" class="btn btn-purple">
-            System Health Check
-        </a>
-
-        <a
-            href="admin_logout.php"
-            class="btn btn-red"
-            onclick="return confirm('Are you sure you want to logout?');"
-        >
-            Logout
-        </a>
-
+        <a href="index.php" class="btn btn-blue">Home</a>
+        <a href="history.php" class="btn btn-gray">Upload History</a>
+        <a href="admin_settings.php" class="btn btn-purple">Admin Settings</a>
+        <a href="admin_change_password.php" class="btn btn-green">Change Password</a>
+        <a href="system_status.php" class="btn btn-purple">System Health Check</a>
+        <a href="admin_logout.php" class="btn btn-red"
+           onclick="return confirm('Are you sure you want to logout?');">Logout</a>
     </div>
-
 </header>
 
 <?php if (isset($_GET["deleted"])): ?>
-
 <div class="section">
-    <p style="color:#4ade80;">
-        Media record deleted successfully.
-    </p>
+    <p style="color:#4ade80;">Media record deleted successfully.</p>
 </div>
-
 <?php endif; ?>
 
-<!-- Dashboard Statistics -->
-
 <div class="stats">
-
-    <div class="stat-card">
-        <p>Total Uploads</p>
-        <h2><?php echo $totalUploads; ?></h2>
-    </div>
-
-    <div class="stat-card">
-        <p>Total Images</p>
-        <h2><?php echo $totalImages; ?></h2>
-    </div>
-
-    <div class="stat-card">
-        <p>Total Videos</p>
-        <h2><?php echo $totalVideos; ?></h2>
-    </div>
-
-    <div class="stat-card">
-        <p>AI Generated</p>
-        <h2><?php echo $totalAI; ?></h2>
-    </div>
-
-    <div class="stat-card">
-        <p>Likely Authentic</p>
-        <h2><?php echo $totalAuthentic; ?></h2>
-    </div>
-
-    <div class="stat-card">
-        <p>Inconclusive</p>
-        <h2><?php echo $totalInconclusive; ?></h2>
-    </div>
-
+    <div class="stat-card"><p>Total Uploads</p><h2><?php echo $totalUploads; ?></h2></div>
+    <div class="stat-card"><p>Total Images</p><h2><?php echo $totalImages; ?></h2></div>
+    <div class="stat-card"><p>Total Videos</p><h2><?php echo $totalVideos; ?></h2></div>
+    <div class="stat-card"><p>AI Generated</p><h2><?php echo $totalAI; ?></h2></div>
+    <div class="stat-card"><p>Likely Authentic</p><h2><?php echo $totalAuthentic; ?></h2></div>
+    <div class="stat-card"><p>Inconclusive</p><h2><?php echo $totalInconclusive; ?></h2></div>
 </div>
 
-<!-- Analytics Chart -->
-
 <div class="section">
-
     <h2>Analytics Overview</h2>
-
-    <div class="chart-container">
-        <canvas id="analyticsChart"></canvas>
-    </div>
-
+    <div class="chart-container"><canvas id="analyticsChart"></canvas></div>
 </div>
 
-<!-- Backup and Export -->
-
 <div class="section">
-
     <h2>Reports & Backup Management</h2>
-
     <div class="actions">
-
-        <a href="<?php echo e($csvURL); ?>" class="btn btn-green">
-            Export CSV
-        </a>
-
-        <a href="<?php echo e($pdfURL); ?>" class="btn btn-purple">
-            Export PDF
-        </a>
-
-        <a
-            href="admin_backup.php?token=<?php echo urlencode($csrfToken); ?>"
-            class="btn btn-blue"
-            onclick="return confirm('Download database backup?');"
-        >
-            Database Backup
-        </a>
-
-        <a
-            href="admin_media_backup.php?token=<?php echo urlencode($csrfToken); ?>"
-            class="btn btn-green"
-            onclick="return confirm('Download all uploaded media files as ZIP?');"
-        >
-            Media Backup ZIP
-        </a>
-
-        <a href="system_status.php" class="btn btn-purple">
-            System Health Check
-        </a>
-
+        <a href="<?php echo e($csvURL); ?>" class="btn btn-green">Export CSV</a>
+        <a href="<?php echo e($pdfURL); ?>" class="btn btn-purple">Export PDF</a>
+        <a href="admin_backup.php?token=<?php echo urlencode($csrfToken); ?>"
+           class="btn btn-blue"
+           onclick="return confirm('Download database backup?');">Database Backup</a>
+        <a href="admin_media_backup.php?token=<?php echo urlencode($csrfToken); ?>"
+           class="btn btn-green"
+           onclick="return confirm('Download all uploaded media files as ZIP?');">Media Backup ZIP</a>
+        <a href="system_status.php" class="btn btn-purple">System Health Check</a>
     </div>
-
 </div>
 
-<!-- Search and Filters -->
-
 <div class="section">
-
     <h2>Search & Filter Uploads</h2>
 
     <form method="GET" action="admin.php" class="filters">
-
-        <input
-            type="text"
-            name="search"
-            placeholder="Search filename..."
-            value="<?php echo e($search); ?>"
-        >
+        <input type="text" name="search" placeholder="Search filename..."
+               value="<?php echo e($search); ?>">
 
         <select name="type">
-
             <option value="">All Media Types</option>
-
-            <option
-                value="image"
-                <?php echo $type === "image" ? "selected" : ""; ?>
-            >
-                Images
-            </option>
-
-            <option
-                value="video"
-                <?php echo $type === "video" ? "selected" : ""; ?>
-            >
-                Videos
-            </option>
-
+            <option value="image" <?php echo $type === "image" ? "selected" : ""; ?>>Images</option>
+            <option value="video" <?php echo $type === "video" ? "selected" : ""; ?>>Videos</option>
         </select>
 
         <select name="result">
-
             <option value="">All Results</option>
-
-            <option
-                value="ai"
-                <?php echo $resultFilter === "ai" ? "selected" : ""; ?>
-            >
-                AI Generated
-            </option>
-
-            <option
-                value="authentic"
-                <?php echo $resultFilter === "authentic" ? "selected" : ""; ?>
-            >
-                Likely Authentic
-            </option>
-
-            <option
-                value="inconclusive"
-                <?php echo $resultFilter === "inconclusive" ? "selected" : ""; ?>
-            >
-                Inconclusive
-            </option>
-
+            <option value="ai" <?php echo $resultFilter === "ai" ? "selected" : ""; ?>>AI Generated</option>
+            <option value="authentic" <?php echo $resultFilter === "authentic" ? "selected" : ""; ?>>Likely Authentic</option>
+            <option value="inconclusive" <?php echo $resultFilter === "inconclusive" ? "selected" : ""; ?>>Inconclusive</option>
         </select>
 
-        <input
-            type="date"
-            name="start_date"
-            value="<?php echo e($startDate); ?>"
-        >
+        <input type="date" name="start_date" value="<?php echo e($startDate); ?>">
+        <input type="date" name="end_date" value="<?php echo e($endDate); ?>">
 
-        <input
-            type="date"
-            name="end_date"
-            value="<?php echo e($endDate); ?>"
-        >
-
-        <button type="submit" class="btn btn-blue">
-            Apply Filters
-        </button>
-
-        <a href="admin.php" class="btn btn-gray">
-            Reset
-        </a>
-
+        <button type="submit" class="btn btn-blue">Apply Filters</button>
+        <a href="admin.php" class="btn btn-gray">Reset</a>
     </form>
 
-    <p class="subtitle">
-        Showing <?php echo $totalFiltered; ?> matching records.
-    </p>
-
+    <p class="subtitle">Showing <?php echo $totalFiltered; ?> matching records.</p>
 </div>
 
-<!-- Recent Uploads -->
-
 <div class="section">
-
     <h2>Recent Uploads</h2>
 
     <div class="table-wrap">
+    <table>
+        <thead>
+        <tr>
+            <th>ID</th>
+            <th>Preview</th>
+            <th>File Name</th>
+            <th>File Type</th>
+            <th>Detection Result</th>
+            <th>Upload Date</th>
+            <th>Actions</th>
+        </tr>
+        </thead>
 
-        <table>
+        <tbody>
+        <?php if ($mediaResult->num_rows > 0): ?>
 
-            <thead>
+            <?php while ($row = $mediaResult->fetch_assoc()): ?>
 
-                <tr>
-                    <th>ID</th>
-                    <th>Preview</th>
-                    <th>File Name</th>
-                    <th>File Type</th>
-                    <th>Detection Result</th>
-                    <th>Upload Date</th>
-                    <th>Actions</th>
-                </tr>
+                <?php
+                $fileURL = getMediaUrl($row);
+                $fileType = strtolower($row["file_type"] ?? "");
 
-            </thead>
+                $isImage = ($fileType === "image" || strpos($fileType, "image/") === 0);
+                $isVideo = ($fileType === "video" || strpos($fileType, "video/") === 0);
 
-            <tbody>
+                $detection = strtolower($row["detection_result"] ?? "");
+                $resultClass = "result-inconclusive";
 
-            <?php if ($mediaResult->num_rows > 0): ?>
-
-                <?php while ($row = $mediaResult->fetch_assoc()): ?>
-
-                    <?php
-
-                    $fileName = basename($row["file_name"]);
-
-                    $fileURL = "uploads/" . rawurlencode($fileName);
-
-                    $fileType = strtolower($row["file_type"] ?? "");
-
-                    $detection = strtolower(
-                        $row["detection_result"] ?? ""
-                    );
-
-                    $resultClass = "result-inconclusive";
-
-                    if (
-                        strpos($detection, "ai-generated") !== false
-                    ) {
-                        $resultClass = "result-ai";
-
-                    } elseif (
-                        strpos($detection, "authentic") !== false
-                    ) {
-                        $resultClass = "result-authentic";
-                    }
-
-                    $isImage = strpos($fileType, "image/") === 0;
-
-                    $isVideo = strpos($fileType, "video/") === 0;
-
-                    ?>
-
-                    <tr>
-
-                        <td>
-                            <?php echo (int)$row["id"]; ?>
-                        </td>
-
-                        <td>
-
-                            <?php if ($isImage): ?>
-
-                                <a
-                                    href="<?php echo e($fileURL); ?>"
-                                    target="_blank"
-                                >
-
-                                    <img
-                                        src="<?php echo e($fileURL); ?>"
-                                        class="preview"
-                                        alt="Uploaded image"
-                                        loading="lazy"
-                                    >
-
-                                </a>
-
-                            <?php elseif ($isVideo): ?>
-
-                                <video
-                                    class="preview"
-                                    controls
-                                    preload="metadata"
-                                >
-
-                                    <source
-                                        src="<?php echo e($fileURL); ?>"
-                                        type="<?php echo e($fileType); ?>"
-                                    >
-
-                                </video>
-
-                            <?php else: ?>
-
-                                <span>Preview unavailable</span>
-
-                            <?php endif; ?>
-
-                        </td>
-
-                        <td>
-                            <?php echo e($row["file_name"]); ?>
-                        </td>
-
-                        <td>
-                            <?php echo e($row["file_type"]); ?>
-                        </td>
-
-                        <td class="<?php echo e($resultClass); ?>">
-                            <?php echo e($row["detection_result"]); ?>
-                        </td>
-
-                        <td>
-                            <?php echo e($row["upload_date"]); ?>
-                        </td>
-
-                        <td>
-
-                            <div class="actions">
-
-                                <a
-                                    href="<?php echo e($fileURL); ?>"
-                                    target="_blank"
-                                    class="btn btn-blue"
-                                >
-                                    View Media
-                                </a>
-
-                                <a
-                                    href="result.php?id=<?php echo (int)$row["id"]; ?>"
-                                    class="btn btn-green"
-                                >
-                                    View Result
-                                </a>
-
-                                <form
-                                    method="POST"
-                                    action="admin_delete.php"
-                                    onsubmit="return confirm('Are you sure you want to delete this media?');"
-                                >
-
-                                    <input
-                                        type="hidden"
-                                        name="id"
-                                        value="<?php echo (int)$row["id"]; ?>"
-                                    >
-
-                                    <input
-                                        type="hidden"
-                                        name="csrf_token"
-                                        value="<?php echo e($csrfToken); ?>"
-                                    >
-
-                                    <button
-                                        type="submit"
-                                        class="btn btn-red"
-                                    >
-                                        Delete
-                                    </button>
-
-                                </form>
-
-                            </div>
-
-                        </td>
-
-                    </tr>
-
-                <?php endwhile; ?>
-
-            <?php else: ?>
+                if (strpos($detection, "ai-generated") !== false) {
+                    $resultClass = "result-ai";
+                } elseif (strpos($detection, "authentic") !== false) {
+                    $resultClass = "result-authentic";
+                }
+                ?>
 
                 <tr>
+                    <td><?php echo (int)$row["id"]; ?></td>
 
-                    <td colspan="7" class="empty">
-                        No media records found.
+                    <td>
+                        <?php if ($fileURL !== "" && $isImage): ?>
+                            <a href="<?php echo e($fileURL); ?>" target="_blank" rel="noopener noreferrer">
+                                <img src="<?php echo e($fileURL); ?>"
+                                     class="preview" alt="Uploaded image" loading="lazy">
+                            </a>
+
+                        <?php elseif ($fileURL !== "" && $isVideo): ?>
+                            <video class="preview" controls preload="metadata">
+                                <source src="<?php echo e($fileURL); ?>">
+                            </video>
+
+                        <?php else: ?>
+                            <span>Preview unavailable</span>
+                        <?php endif; ?>
                     </td>
 
+                    <td><?php echo e($row["file_name"]); ?></td>
+                    <td><?php echo e($row["file_type"]); ?></td>
+
+                    <td class="<?php echo e($resultClass); ?>">
+                        <?php echo e($row["detection_result"]); ?>
+                    </td>
+
+                    <td><?php echo e($row["upload_date"]); ?></td>
+
+                    <td>
+                        <div class="actions">
+                            <?php if ($fileURL !== ""): ?>
+                                <a href="<?php echo e($fileURL); ?>"
+                                   target="_blank" rel="noopener noreferrer"
+                                   class="btn btn-blue">View Media</a>
+                            <?php endif; ?>
+
+                            <a href="result.php?id=<?php echo (int)$row["id"]; ?>"
+                               class="btn btn-green">View Result</a>
+
+                            <form method="POST" action="admin_delete.php"
+                                  onsubmit="return confirm('Are you sure you want to delete this media?');">
+                                <input type="hidden" name="id" value="<?php echo (int)$row["id"]; ?>">
+                                <input type="hidden" name="csrf_token" value="<?php echo e($csrfToken); ?>">
+                                <button type="submit" class="btn btn-red">Delete</button>
+                            </form>
+                        </div>
+                    </td>
                 </tr>
 
-            <?php endif; ?>
+            <?php endwhile; ?>
 
-            </tbody>
-
-        </table>
-
+        <?php else: ?>
+            <tr><td colspan="7" class="empty">No media records found.</td></tr>
+        <?php endif; ?>
+        </tbody>
+    </table>
     </div>
 
-    <!-- Pagination -->
-
     <?php if ($totalPages > 1): ?>
+    <div class="pagination">
 
-        <div class="pagination">
+        <?php if ($page > 1): ?>
+            <a href="<?php echo e(pageURL($page - 1, $exportParams)); ?>">Previous</a>
+        <?php else: ?>
+            <span class="disabled">Previous</span>
+        <?php endif; ?>
 
-            <?php if ($page > 1): ?>
-
-                <a href="<?php echo e(pageURL($page - 1, $exportParams)); ?>">
-                    Previous
-                </a>
-
+        <?php for ($i = 1; $i <= $totalPages; $i++): ?>
+            <?php if ($i === $page): ?>
+                <span class="active"><?php echo $i; ?></span>
             <?php else: ?>
-
-                <span class="disabled">Previous</span>
-
+                <a href="<?php echo e(pageURL($i, $exportParams)); ?>"><?php echo $i; ?></a>
             <?php endif; ?>
+        <?php endfor; ?>
 
-            <?php for ($i = 1; $i <= $totalPages; $i++): ?>
+        <?php if ($page < $totalPages): ?>
+            <a href="<?php echo e(pageURL($page + 1, $exportParams)); ?>">Next</a>
+        <?php else: ?>
+            <span class="disabled">Next</span>
+        <?php endif; ?>
 
-                <?php if ($i === $page): ?>
-
-                    <span class="active">
-                        <?php echo $i; ?>
-                    </span>
-
-                <?php else: ?>
-
-                    <a href="<?php echo e(pageURL($i, $exportParams)); ?>">
-                        <?php echo $i; ?>
-                    </a>
-
-                <?php endif; ?>
-
-            <?php endfor; ?>
-
-            <?php if ($page < $totalPages): ?>
-
-                <a href="<?php echo e(pageURL($page + 1, $exportParams)); ?>">
-                    Next
-                </a>
-
-            <?php else: ?>
-
-                <span class="disabled">Next</span>
-
-            <?php endif; ?>
-
-        </div>
-
+    </div>
     <?php endif; ?>
-
 </div>
 
 </div>
 
 <script>
-
 const chartCanvas = document.getElementById("analyticsChart");
 
 new Chart(chartCanvas, {
-
     type: "bar",
-
     data: {
-
-        labels: [
-            "AI Generated",
-            "Likely Authentic",
-            "Inconclusive"
-        ],
-
+        labels: ["AI Generated", "Likely Authentic", "Inconclusive"],
         datasets: [{
-
             label: "Media Count",
-
             data: [
                 <?php echo $totalAI; ?>,
                 <?php echo $totalAuthentic; ?>,
                 <?php echo $totalInconclusive; ?>
             ],
-
-            backgroundColor: [
-                "#ef4444",
-                "#22c55e",
-                "#eab308"
-            ],
-
+            backgroundColor: ["#ef4444", "#22c55e", "#eab308"],
             borderRadius: 7
-
         }]
-
     },
-
     options: {
-
         responsive: true,
-
         maintainAspectRatio: false,
-
         plugins: {
-
-            legend: {
-
-                labels: {
-                    color: "#ffffff"
-                }
-
-            }
-
+            legend: { labels: { color: "#ffffff" } }
         },
-
         scales: {
-
             x: {
-
-                ticks: {
-                    color: "#ffffff"
-                },
-
-                grid: {
-                    color: "#334155"
-                }
-
+                ticks: { color: "#ffffff" },
+                grid: { color: "#334155" }
             },
-
             y: {
-
                 beginAtZero: true,
-
-                ticks: {
-                    color: "#ffffff",
-                    precision: 0
-                },
-
-                grid: {
-                    color: "#334155"
-                }
-
+                ticks: { color: "#ffffff", precision: 0 },
+                grid: { color: "#334155" }
             }
-
         }
-
     }
-
 });
-
 </script>
 
 </body>
 </html>
 
 <?php
-
 $dataStmt->close();
 $conn->close();
-
 ?>
