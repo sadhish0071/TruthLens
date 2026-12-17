@@ -13,9 +13,43 @@ if (session_status() !== PHP_SESSION_ACTIVE) session_start();
 require_once __DIR__ . "/db.php";
 $conn->set_charset("utf8mb4");
 
-const TL_PYTHON = "/opt/truthlens-venv/bin/python";
-const TL_MAX = 524288000;
+const TL_MAX = 67108864; // 64 MB: aligned with the deployed PHP upload limit
 const TL_UPLOADS = __DIR__ . "/uploads/";
+
+function tl_python(): ?string {
+    $candidates = [];
+    $env = getenv("TRUTHLENS_PYTHON");
+    if ($env) $candidates[] = $env;
+    $candidates[] = "/opt/truthlens-venv/bin/python";
+    $candidates[] = __DIR__ . "/ai_env313/Scripts/python.exe";
+    $candidates[] = __DIR__ . "/venv/bin/python";
+    foreach ($candidates as $candidate) {
+        if (is_file($candidate) && (DIRECTORY_SEPARATOR === "\\" || is_executable($candidate))) return $candidate;
+    }
+    foreach (["python3", "python"] as $command) {
+        $which = @shell_exec((DIRECTORY_SEPARATOR === "\\" ? "where " : "command -v ") . escapeshellarg($command) . " 2>/dev/null");
+        if (is_string($which) && trim($which) !== "") return trim(explode("\n", trim($which))[0]);
+    }
+    return null;
+}
+
+function tl_media_url($storedPath): string {
+    $path = str_replace("\\", "/", trim((string)$storedPath));
+    $path = ltrim($path, "/");
+    if (strpos($path, "uploads/") !== 0) return "";
+    $name = basename($path);
+    if ($name === "" || $name === "." || $name === "..") return "";
+    return "uploads/" . rawurlencode($name);
+}
+
+function tl_media_kind(array $row): string {
+    $type = strtolower((string)($row["file_type"] ?? ""));
+    $path = (string)($row["file_path"] ?? "");
+    $ext = strtolower(pathinfo(parse_url($path, PHP_URL_PATH) ?: $path, PATHINFO_EXTENSION));
+    if (strpos($type, "image") !== false || in_array($ext, ["jpg","jpeg","png","webp","gif","bmp"], true)) return "image";
+    if (strpos($type, "video") !== false || in_array($ext, ["mp4","webm","mov","avi","mkv"], true)) return "video";
+    return "file";
+}
 
 function e($v): string { return htmlspecialchars((string)$v, ENT_QUOTES, "UTF-8"); }
 function csrf(): string {
@@ -86,9 +120,39 @@ $conn->query("CREATE TABLE IF NOT EXISTS admin_users(
  password_hash VARCHAR(255) NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-$col=$conn->query("SHOW COLUMNS FROM media LIKE 'user_id'");
-if($col && $col->num_rows===0) $conn->query("ALTER TABLE media ADD user_id INT NULL");
-if(!is_dir(TL_UPLOADS)) mkdir(TL_UPLOADS,0755,true);
+$mediaCreate = "CREATE TABLE IF NOT EXISTS media (
+ id INT AUTO_INCREMENT PRIMARY KEY,
+ file_name VARCHAR(255) NOT NULL DEFAULT '',
+ file_type VARCHAR(30) NOT NULL DEFAULT '',
+ file_path TEXT NULL,
+ detection_result VARCHAR(120) NOT NULL DEFAULT 'Analysis Failed',
+ ai_probability DECIMAL(6,2) NULL,
+ user_id INT NULL,
+ upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+if (!$conn->query($mediaCreate)) {
+    http_response_code(500);
+    exit("TruthLens database setup failed while creating media table: " . e($conn->error));
+}
+$requiredMediaColumns = [
+    "file_name" => "ALTER TABLE media ADD COLUMN file_name VARCHAR(255) NOT NULL DEFAULT ''",
+    "file_type" => "ALTER TABLE media ADD COLUMN file_type VARCHAR(30) NOT NULL DEFAULT ''",
+    "file_path" => "ALTER TABLE media ADD COLUMN file_path TEXT NULL",
+    "detection_result" => "ALTER TABLE media ADD COLUMN detection_result VARCHAR(120) NOT NULL DEFAULT 'Analysis Failed'",
+    "ai_probability" => "ALTER TABLE media ADD COLUMN ai_probability DECIMAL(6,2) NULL",
+    "user_id" => "ALTER TABLE media ADD COLUMN user_id INT NULL",
+    "upload_date" => "ALTER TABLE media ADD COLUMN upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+];
+foreach ($requiredMediaColumns as $columnName => $alterSql) {
+    $check = $conn->query("SHOW COLUMNS FROM media LIKE '" . $conn->real_escape_string($columnName) . "'");
+    if ($check && $check->num_rows === 0 && !$conn->query($alterSql)) {
+        http_response_code(500);
+        exit("TruthLens database setup failed for media." . e($columnName) . ": " . e($conn->error));
+    }
+}
+if(!is_dir(TL_UPLOADS) && !mkdir(TL_UPLOADS,0755,true) && !is_dir(TL_UPLOADS)) {
+    http_response_code(500); exit("Unable to create uploads folder.");
+}
 
 $site=get_setting($conn,"website_name","TruthLens");
 $maintenance=get_setting($conn,"maintenance_mode","0")==="1";
@@ -103,7 +167,7 @@ if($_SERVER["REQUEST_METHOD"]==="POST" && $action==="upload"){
     if(!isset($_FILES["media"])) reply(["success"=>false,"message"=>"Choose an image or video file."],400);
     $f=$_FILES["media"];
     if($f["error"]!==UPLOAD_ERR_OK) reply(["success"=>false,"message"=>"Upload failed. Check PHP upload limits and try again."],400);
-    if($f["size"]<1 || $f["size"]>TL_MAX) reply(["success"=>false,"message"=>"Maximum file size is 500 MB."],400);
+    if($f["size"]<1 || $f["size"]>TL_MAX) reply(["success"=>false,"message"=>"Maximum file size is 64 MB."],400);
 
     $mime=(new finfo(FILEINFO_MIME_TYPE))->file($f["tmp_name"]);
     $types=[
@@ -124,9 +188,12 @@ if($_SERVER["REQUEST_METHOD"]==="POST" && $action==="upload"){
     $script=__DIR__.DIRECTORY_SEPARATOR.($kind==="image"?"image_test.py":"video_test.py");
     $prob=null; $detection="Analysis Failed"; $message="File saved, but AI analysis failed."; $frames=null;
 
-    if(is_file(TL_PYTHON) && is_file($script)){
-        $cmd=escapeshellarg(TL_PYTHON)." ".escapeshellarg($script)." ".escapeshellarg($abs)." 2>&1";
-        $out=[]; $rc=1; exec($cmd,$out,$rc);
+    $pythonBin = tl_python();
+    if($pythonBin && is_file($script) && function_exists("exec")){
+        $errorLog = TL_UPLOADS . "analysis_" . bin2hex(random_bytes(6)) . ".log";
+        $cmd=escapeshellarg($pythonBin)." ".escapeshellarg($script)." ".escapeshellarg($abs)." 2>".escapeshellarg($errorLog);
+        $out=[]; $rc=1; @exec($cmd,$out,$rc);
+        if (is_file($errorLog)) @unlink($errorLog);
         $data=json_decode(trim(implode("\n",$out)),true);
         if($rc===0 && is_array($data) && !empty($data["success"]) &&
            isset($data["ai_probability"]) && is_numeric($data["ai_probability"])){
@@ -315,7 +382,7 @@ if($action==="backup_media"){
 }
 
 if($action==="health_check"){
-    $checks=["Database connection"=>$conn->ping(),"PHP version"=>version_compare(PHP_VERSION,"8.0.0",">="),"MySQLi extension"=>extension_loaded("mysqli"),"ZIP extension"=>class_exists("ZipArchive"),"Python executable"=>is_file(TL_PYTHON),"Image detector"=>is_file(__DIR__."/image_test.py"),"Video detector"=>is_file(__DIR__."/video_test.py"),"ONNX model"=>is_file(__DIR__."/models/image_detector/model.onnx"),"Uploads folder writable"=>is_dir(TL_UPLOADS)&&is_writable(TL_UPLOADS)];
+    $checks=["Database connection"=>$conn->ping(),"PHP version"=>version_compare(PHP_VERSION,"8.0.0",">="),"MySQLi extension"=>extension_loaded("mysqli"),"ZIP extension"=>class_exists("ZipArchive"),"Python executable"=>(tl_python() !== null),"Image detector"=>is_file(__DIR__."/image_test.py"),"Video detector"=>is_file(__DIR__."/video_test.py"),"ONNX model"=>is_file(__DIR__."/models/image_detector/model.onnx"),"Uploads folder writable"=>is_dir(TL_UPLOADS)&&is_writable(TL_UPLOADS)];
     ?><!doctype html><html><head><meta charset="utf-8"><title>TruthLens Health Check</title><style>body{font:16px Arial;background:#08111f;color:#edf5ff;padding:30px}table{border-collapse:collapse;width:100%;max-width:850px}td,th{padding:12px;border-bottom:1px solid #345}a{color:#43dfd0}</style></head><body><h1>TruthLens System Health Check</h1><table><tr><th>Component</th><th>Status</th></tr><?php foreach($checks as $name=>$ok): ?><tr><td><?=e($name)?></td><td style="color:<?=$ok?'#22c55e':'#ff7777'?>"><?=$ok?'OK':'CHECK REQUIRED'?></td></tr><?php endforeach; ?></table><p><a href="?page=admin">Back to Admin Dashboard</a></p></body></html><?php exit;
 }
 
@@ -361,48 +428,9 @@ button,.btn{border:0;border-radius:10px;padding:11px 17px;background:linear-grad
 .score-green{color:#22c55e}.score-red{color:#ef4444}.score-yellow{color:#eab308}
 table{width:100%;border-collapse:collapse;min-width:650px}th,td{text-align:left;padding:11px;border-bottom:1px solid var(--line);font-size:13px}th{color:var(--cyan)}.tablewrap{overflow:auto}.stat{padding:17px;background:var(--panel2);border:1px solid var(--line);border-radius:13px}.stat strong{display:block;font-size:27px}.small{font-size:12px;color:var(--muted)}footer{text-align:center;color:var(--muted);padding:35px 0}
 @media(max-width:650px){.nav{padding:12px 0;align-items:flex-start;flex-direction:column}.hero{padding-top:42px}.panel{padding:17px}}
-/* Original standalone admin.php visual theme */
-body.admin-mode{background:#101426;color:#f4f6ff;font-family:Arial,sans-serif}
-body.admin-mode header{display:none}
-body.admin-mode main.wrap{width:min(1400px,94%);max-width:1400px;margin:0 auto}
-.admin-shell{padding:28px 0 55px}
-.admin-topbar{display:flex;justify-content:space-between;align-items:center;gap:18px;flex-wrap:wrap;margin-bottom:28px}
-.admin-heading h1{margin:0;color:#62d9ff;font-size:30px}
-.admin-heading p{margin:5px 0 0;color:#aeb8d0}
-.admin-nav{display:flex;gap:10px;flex-wrap:wrap}
-.admin-nav a,.admin-btn{display:inline-block;padding:10px 15px;border-radius:8px;background:#6547d9;color:#fff;text-decoration:none;font-weight:700;border:0;cursor:pointer}
-.admin-nav a:hover,.admin-btn:hover{background:#765ce8;text-decoration:none}
-.admin-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:22px 0}
-.admin-stat{background:#1c2340;border:1px solid #303a60;border-radius:12px;padding:22px;box-shadow:0 8px 24px #0002;transition:.2s}
-.admin-stat:hover{transform:translateY(-3px);border-color:#6547d9}
-.admin-stat h3{margin:0 0 10px;color:#b9c4e0;font-size:15px;font-weight:600}
-.admin-stat strong{font-size:32px;color:#62d9ff}
-.admin-section{background:#1c2340;border:1px solid #303a60;border-radius:12px;padding:22px;margin:22px 0;box-shadow:0 8px 24px #0002}
-.admin-section h2{margin:0 0 18px;color:#62d9ff;font-size:21px}
-.admin-filters{display:grid;grid-template-columns:repeat(5,minmax(130px,1fr));gap:12px;align-items:end;margin:15px 0 20px}
-.admin-filters label{display:block;color:#cbd3e8;font-size:13px;margin-bottom:6px}
-.admin-filters input,.admin-filters select{width:100%;padding:10px;border:1px solid #414c70;border-radius:7px;background:#101426;color:#fff}
-.admin-table-wrap{overflow-x:auto}
-.admin-table{width:100%;min-width:1080px;border-collapse:collapse}
-.admin-table th{background:#6547d9;color:#fff;padding:13px 11px;text-align:left;font-size:13px}
-.admin-table td{padding:12px 11px;border-bottom:1px solid #343d5e;color:#e8ecfa;font-size:13px;vertical-align:middle}
-.admin-table tr:hover td{background:#252d4d}
-.admin-preview{width:100px;height:85px;max-height:85px;object-fit:cover;border-radius:6px;display:block;background:#000}
-.admin-actions{display:flex;gap:7px;align-items:center;flex-wrap:wrap;min-width:245px}
-.admin-actions form{margin:0}
-.admin-actions a,.admin-actions button{padding:8px 10px;font-size:12px;white-space:nowrap}
-.admin-actions .danger{background:#b8324a;color:white}
-.admin-pagination{display:flex;gap:7px;flex-wrap:wrap;margin-top:18px}
-.admin-pagination a{padding:8px 12px;background:#30395d;border-radius:7px;color:#fff}
-.admin-pagination a.active{background:#6547d9}
-.admin-tools{display:flex;gap:9px;flex-wrap:wrap;margin:15px 0}
-.admin-tools a{font-size:12px}
-.admin-empty{text-align:center;padding:25px;color:#aeb8d0}
-@media(max-width:850px){.admin-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:520px){.admin-stats{grid-template-columns:1fr}.admin-filters{grid-template-columns:1fr}.admin-heading h1{font-size:24px}.admin-section{padding:14px}}
 </style>
 </head>
-<body class="<?=($page === "admin" && admin_ok()) ? "admin-mode" : ""?>">
+<body>
 <header><div class="wrap nav">
 <a class="logo" href="<?=e(basename(__FILE__))?>">Truth<span>Lens.</span></a>
 <nav class="navlinks">
@@ -469,113 +497,81 @@ $s->bind_param("i",$uid);$s->execute();$rows=$s->get_result(); ?>
 <?php elseif($page==="change_password" && admin_ok()): ?>
 <section class="panel" style="max-width:560px;margin:45px auto"><h2>Change Admin Password</h2><form method="post" action="?action=change_admin_password"><input type="hidden" name="csrf_token" value="<?=e($token)?>"><div class="field"><label>Current password</label><input type="password" name="current_password" required></div><div class="field"><label>New password (minimum 10 characters)</label><input type="password" name="new_password" minlength="10" required></div><div class="field"><label>Confirm new password</label><input type="password" name="confirm_password" minlength="10" required></div><button>Update Password</button></form><p><a class="btn secondary" href="?page=admin">Back to Admin</a></p></section>
 
-
-<style>
-/* Admin preview sizing and action layout follow the original admin.php table. */
-.admin-preview{width:100px;max-height:85px;object-fit:cover;border-radius:6px;display:block;background:#000}
-.admin-action-row{display:flex;flex-wrap:wrap;align-items:center;gap:7px;min-width:245px}
-.admin-action-row .btn,.admin-action-row button{padding:8px 11px;font-size:12px;white-space:nowrap}
-.admin-action-row form{margin:0}
-.admin-table{min-width:1100px}
-.admin-table th,.admin-table td{vertical-align:middle}
-.admin-file-name{max-width:220px;overflow-wrap:anywhere}
-</style>
+<?php elseif($page==="admin_result" && admin_ok()): ?>
+<?php
+$rid = max(0, (int)($_GET["id"] ?? 0));
+$detailStmt = $conn->prepare("SELECT * FROM media WHERE id=? LIMIT 1");
+if (!$detailStmt) { http_response_code(500); exit("Unable to prepare result query: " . e($conn->error)); }
+$detailStmt->bind_param("i", $rid);
+$detailStmt->execute();
+$detail = $detailStmt->get_result()->fetch_assoc();
+$detailStmt->close();
+?>
+<section class="panel">
+<h2>Media Analysis Result</h2>
+<?php if (!$detail): ?><p class="muted">Record not found.</p><?php else: ?>
+<p><strong>File:</strong> <?=e($detail["file_name"] ?? "")?></p>
+<p><strong>Media type:</strong> <?=e($detail["file_type"] ?? "")?></p>
+<p><strong>Detection result:</strong> <?=e($detail["detection_result"] ?? "")?></p>
+<p><strong>AI probability:</strong> <?=($detail["ai_probability"] === null ? "N/A" : e($detail["ai_probability"])."%")?></p>
+<p><strong>Upload date:</strong> <?=e($detail["upload_date"] ?? "")?></p>
+<?php $detailKind=tl_media_kind($detail); $detailUrl=tl_media_url($detail["file_path"] ?? ""); ?>
+<?php if ($detailUrl && $detailKind === "image"): ?><img src="<?=e($detailUrl)?>" class="preview" alt="Uploaded media">
+<?php elseif ($detailUrl && $detailKind === "video"): ?><video class="preview" controls preload="metadata"><source src="<?=e($detailUrl)?>"></video>
+<?php else: ?><p class="muted">Preview is unavailable for this record.</p><?php endif; ?>
+<?php endif; ?>
+<p><a class="btn secondary" href="?page=admin">Back to Admin Dashboard</a></p>
+</section>
 
 <?php elseif($page==="admin" && admin_ok()): ?>
 <?php
-$countQuery = $conn->query("     SELECT         COUNT(*) AS total,         SUM(file_type='image') AS images,         SUM(file_type='video') AS videos,         SUM(detection_result LIKE 'AI-generated%' OR detection_result LIKE 'AI %') AS ai,         SUM(detection_result LIKE 'Original%') AS authentic,         SUM(detection_result LIKE 'Inconclusive%') AS inconclusive     FROM media ");  if ($countQuery === false) {     error_log("TruthLens Admin Count Query Error: " . $conn->error);     die("Admin Dashboard Database Error: " . e($conn->error)); }  $counts = $countQuery->fetch_assoc();
+$countsQuery = $conn->query("SELECT
+ COUNT(*) AS total,
+ COALESCE(SUM(CASE WHEN LOWER(file_type) LIKE '%image%' THEN 1 ELSE 0 END),0) AS images,
+ COALESCE(SUM(CASE WHEN LOWER(file_type) LIKE '%video%' THEN 1 ELSE 0 END),0) AS videos,
+ COALESCE(SUM(CASE WHEN detection_result LIKE 'AI-generated%' OR detection_result LIKE 'AI %' THEN 1 ELSE 0 END),0) AS ai,
+ COALESCE(SUM(CASE WHEN detection_result LIKE 'Original%' THEN 1 ELSE 0 END),0) AS authentic,
+ COALESCE(SUM(CASE WHEN detection_result LIKE 'Inconclusive%' THEN 1 ELSE 0 END),0) AS inconclusive
+ FROM media");
+if (!$countsQuery) {
+    http_response_code(500);
+    exit("Admin dashboard database query failed: " . e($conn->error));
+}
+$counts = $countsQuery->fetch_assoc() ?: ["total"=>0,"images"=>0,"videos"=>0,"ai"=>0,"authentic"=>0,"inconclusive"=>0];
 $search=trim($_GET["search"]??"");$type=$_GET["type"]??"";$res=$_GET["result"]??"";
-$dateFrom=trim($_GET["date_from"]??"");$dateTo=trim($_GET["date_to"]??"");
 $per=10;$p=max(1,(int)($_GET["p"]??1));$where=" WHERE 1=1";$bt="";$bp=[];
 if($search!==""){$where.=" AND file_name LIKE ?";$bt.="s";$bp[]="%".$search."%";}
 if(in_array($type,["image","video"],true)){$where.=" AND file_type=?";$bt.="s";$bp[]=$type;}
 if($res!==""){$where.=" AND detection_result=?";$bt.="s";$bp[]=$res;}
-if($dateFrom!=="" && preg_match('/^\d{4}-\d{2}-\d{2}$/',$dateFrom)){$where.=" AND DATE(upload_date)>=?";$bt.="s";$bp[]=$dateFrom;}
-if($dateTo!=="" && preg_match('/^\d{4}-\d{2}-\d{2}$/',$dateTo)){$where.=" AND DATE(upload_date)<=?";$bt.="s";$bp[]=$dateTo;}
 $c=$conn->prepare("SELECT COUNT(*) n FROM media".$where);if($bt!=="")$c->bind_param($bt,...$bp);$c->execute();$total=(int)$c->get_result()->fetch_assoc()["n"];$c->close();
 $pages=max(1,(int)ceil($total/$per));$p=min($p,$pages);$offset=($p-1)*$per;
 $q=$conn->prepare("SELECT * FROM media".$where." ORDER BY upload_date DESC LIMIT ? OFFSET ?");
 $bt2=$bt."ii";$bp2=$bp;$bp2[]=$per;$bp2[]=$offset;$q->bind_param($bt2,...$bp2);$q->execute();$records=$q->get_result();
-$chartRows=$conn->query("SELECT DATE_FORMAT(upload_date,'%Y-%m-%d') day, COUNT(*) uploads, SUM(detection_result LIKE 'AI-generated%' OR detection_result LIKE 'AI %') ai_count, SUM(detection_result LIKE 'Original%') original_count, SUM(detection_result LIKE 'Inconclusive%') uncertain_count FROM media WHERE upload_date >= DATE_SUB(CURDATE(),INTERVAL 6 DAY) GROUP BY DATE(upload_date) ORDER BY DATE(upload_date)");
-$chartLabels=[];$chartUploads=[];$chartAI=[];$chartOriginal=[];$chartUncertain=[];
-while($cr=$chartRows->fetch_assoc()){$chartLabels[]=$cr['day'];$chartUploads[]=(int)$cr['uploads'];$chartAI[]=(int)$cr['ai_count'];$chartOriginal[]=(int)$cr['original_count'];$chartUncertain[]=(int)$cr['uncertain_count'];}
 ?>
-<div class="admin-shell">
- <div class="admin-topbar">
-  <div class="admin-heading"><h1>TruthLens Admin Dashboard</h1><p>Website Analytics and Media Management</p></div>
-  <nav class="admin-nav"><a href="<?=e(basename(__FILE__))?>">Home Page</a><a href="?page=history">Upload History</a><a href="?action=admin_logout">Logout</a></nav>
- </div>
- <div class="admin-stats">
-  <div class="admin-stat"><h3>Total Uploads</h3><strong><?=e($counts["total"]??0)?></strong></div>
-  <div class="admin-stat"><h3>Total Images</h3><strong><?=e($counts["images"]??0)?></strong></div>
-  <div class="admin-stat"><h3>Total Videos</h3><strong><?=e($counts["videos"]??0)?></strong></div>
-  <div class="admin-stat"><h3>AI Generated</h3><strong><?=e($counts["ai"]??0)?></strong></div>
-  <div class="admin-stat"><h3>Likely Authentic</h3><strong><?=e($counts["authentic"]??0)?></strong></div>
-  <div class="admin-stat"><h3>Inconclusive</h3><strong><?=e($counts["inconclusive"]??0)?></strong></div>
- </div>
- <section class="admin-section"><h2>Detection Analytics</h2><canvas id="truthLensAnalytics" height="105"></canvas></section>
- <section class="admin-section">
-  <h2>Media Management &amp; Preview</h2>
-  <div class="admin-tools">
-   <a class="admin-btn" href="?action=export_csv&amp;search=<?=urlencode($search)?>&amp;type=<?=urlencode($type)?>&amp;result=<?=urlencode($res)?>">Export CSV</a>
-   <a class="admin-btn" href="?action=export_pdf">Export PDF</a>
-   <a class="admin-btn" href="?action=backup_database">Database Backup</a>
-   <a class="admin-btn" href="?action=backup_media">Media Backup ZIP</a>
-   <a class="admin-btn" href="?action=health_check">System Health Check</a>
-   <a class="admin-btn" href="?page=settings">Website Settings</a>
-   <a class="admin-btn" href="?page=change_password">Change Password</a>
-  </div>
-  <form method="get" class="admin-filters">
-   <input type="hidden" name="page" value="admin">
-   <div><label>Search filename</label><input name="search" value="<?=e($search)?>" placeholder="Search file name"></div>
-   <div><label>Media Type</label><select name="type"><option value="">All Media</option><option value="image" <?=$type==="image"?"selected":""?>>Image</option><option value="video" <?=$type==="video"?"selected":""?>>Video</option></select></div>
-   <div><label>Detection Result</label><select name="result"><option value="">All Results</option><?php foreach(["AI-generated Image","Original Image","Inconclusive Image","AI-generated Video","Original Video","Inconclusive Video","AI Image","AI Video","Inconclusive","Analysis Failed"] as $v): ?><option value="<?=e($v)?>" <?=$res===$v?"selected":""?>><?=e($v)?></option><?php endforeach; ?></select></div>
-   <div><label>From Date</label><input type="date" name="date_from" value="<?=e($dateFrom)?>"></div>
-   <div><label>To Date</label><input type="date" name="date_to" value="<?=e($dateTo)?>"></div>
-   <div><button class="admin-btn" type="submit">Apply Filters</button> <a class="admin-btn" href="?page=admin">Reset</a></div>
-  </form>
-  <div class="admin-table-wrap"><table class="admin-table">
-   <thead><tr><th>ID</th><th>Preview</th><th>File Name</th><th>File Type</th><th>Detection Result</th><th>Upload Date</th><th>Actions</th></tr></thead><tbody>
-   <?php if($records->num_rows>0): while($r=$records->fetch_assoc()): ?>
-   <?php $mediaUrl=(string)$r["file_path"];$mediaType=strtolower((string)$r["file_type"]);$mediaExt=strtolower(pathinfo(parse_url($mediaUrl,PHP_URL_PATH) ?: $mediaUrl,PATHINFO_EXTENSION));$isImage=($mediaType==="image" || strpos($mediaType,"image/")===0 || in_array($mediaExt,["jpg","jpeg","png","webp","gif","bmp"],true));$isVideo=($mediaType==="video" || strpos($mediaType,"video/")===0 || in_array($mediaExt,["mp4","webm","mov","avi","mkv"],true)); ?>
-   <tr><td><?=e($r["id"])?></td><td><?php if($isImage): ?><a href="<?=e($mediaUrl)?>" target="_blank" rel="noopener"><img src="<?=e($mediaUrl)?>" class="admin-preview" alt="Uploaded image" loading="lazy"></a><?php elseif($isVideo): ?><video class="admin-preview" controls preload="metadata"><source src="<?=e($mediaUrl)?>"></video><?php else: ?><span>Preview unavailable</span><?php endif; ?></td>
-   <td><?=e($r["file_name"])?></td><td><?=e(ucfirst($r["file_type"]))?></td><td><?=e($r["detection_result"])?></td><td><?=e($r["upload_date"])?></td>
-   <td><div class="admin-actions"><a class="admin-btn" href="<?=e($mediaUrl)?>" target="_blank" rel="noopener">View Media</a><a class="admin-btn" href="?page=admin_result&amp;id=<?=e($r["id"])?>">View Result</a><form method="post" action="?action=delete_media" onsubmit="return confirm('Are you sure you want to delete this media?');"><input type="hidden" name="csrf_token" value="<?=e($token)?>"><input type="hidden" name="id" value="<?=e($r["id"])?>"><button class="admin-btn danger" type="submit">Delete</button></form></div></td></tr>
-   <?php endwhile; else: ?><tr><td colspan="7" class="admin-empty">No media records found.</td></tr><?php endif; ?>
-   </tbody></table></div>
-  <p>Showing page <?=e($p)?> of <?=e($pages)?> — <?=e($total)?> records</p>
-  <div class="admin-pagination"><?php for($i=1;$i<=$pages;$i++): ?><a class="<?=$i===$p?'active':''?>" href="?page=admin&amp;p=<?=$i?>&amp;search=<?=urlencode($search)?>&amp;type=<?=urlencode($type)?>&amp;result=<?=urlencode($res)?>&amp;date_from=<?=urlencode($dateFrom)?>&amp;date_to=<?=urlencode($dateTo)?>"><?=$i?></a><?php endfor; ?></div>
- </section>
-</div>
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-<script>
-(function(){const el=document.getElementById('truthLensAnalytics');if(!el||typeof Chart==='undefined')return;
-new Chart(el,{type:'bar',data:{labels:<?=json_encode($chartLabels)?>,datasets:[
-{label:'Total Uploads',data:<?=json_encode($chartUploads)?>,backgroundColor:'#6547d9'},
-{label:'AI Generated',data:<?=json_encode($chartAI)?>,backgroundColor:'#e05b78'},
-{label:'Likely Authentic',data:<?=json_encode($chartOriginal)?>,backgroundColor:'#36b78a'},
-{label:'Inconclusive',data:<?=json_encode($chartUncertain)?>,backgroundColor:'#e0ad4d'}]},options:{responsive:true,plugins:{legend:{labels:{color:'#f4f6ff'}}},scales:{x:{ticks:{color:'#cbd3e8'},grid:{color:'#303a60'}},y:{beginAtZero:true,ticks:{precision:0,color:'#cbd3e8'},grid:{color:'#303a60'}}}}});})();
-</script>
-<?php $q->close(); ?>
-
-<?php elseif($page==="admin_result" && admin_ok()): ?>
-<?php
-$rid=max(0,(int)($_GET["id"]??0));
-$rs=$conn->prepare("SELECT * FROM media WHERE id=? LIMIT 1");
-$rs->bind_param("i",$rid);$rs->execute();$detail=$rs->get_result()->fetch_assoc();$rs->close();
-?>
-<section class="panel">
-<h2>Media Analysis Result</h2>
-<?php if(!$detail): ?><p class="muted">Record not found.</p><?php else: ?>
-<p><strong>File:</strong> <?=e($detail["file_name"])?></p>
-<p><strong>Media type:</strong> <?=e($detail["file_type"])?></p>
-<p><strong>Detection result:</strong> <?=e($detail["detection_result"])?></p>
-<p><strong>AI probability:</strong> <?=$detail["ai_probability"]===null?"N/A":e($detail["ai_probability"])."%"?></p>
-<p><strong>Upload date:</strong> <?=e($detail["upload_date"])?></p>
-<?php $detailType=strtolower((string)$detail["file_type"]);$detailUrl=(string)$detail["file_path"];if($detailType==="image"): ?><img src="<?=e($detailUrl)?>" class="preview" alt="Uploaded media"><?php elseif($detailType==="video"): ?><video class="preview" controls preload="metadata"><source src="<?=e($detailUrl)?>"></video><?php endif; ?>
-<?php endif; ?>
-<p><a class="btn secondary" href="?page=admin">Back to Admin Dashboard</a></p>
+<section class="panel"><h2>Admin Dashboard</h2><div class="grid">
+<div class="stat"><strong><?=e($counts["total"]??0)?></strong>Total uploads</div>
+<div class="stat"><strong><?=e($counts["images"]??0)?></strong>Images</div>
+<div class="stat"><strong><?=e($counts["videos"]??0)?></strong>Videos</div>
+<div class="stat"><strong><?=e($counts["ai"]??0)?></strong>AI-generated</div>
+<div class="stat"><strong><?=e($counts["authentic"]??0)?></strong>Original</div>
+<div class="stat"><strong><?=e($counts["inconclusive"]??0)?></strong>Inconclusive</div></div>
+<p class="grid"><a class="btn secondary" href="?page=settings">Website Settings</a><a class="btn secondary" href="?page=change_password">Change Password</a><a class="btn secondary" href="?action=export_csv&amp;search=<?=urlencode($search)?>&amp;type=<?=urlencode($type)?>&amp;result=<?=urlencode($res)?>">Export CSV</a><a class="btn secondary" href="?action=export_pdf">Export PDF</a><a class="btn secondary" href="?action=backup_database">Database Backup</a><a class="btn secondary" href="?action=backup_media">Media Backup ZIP</a><a class="btn secondary" href="?action=health_check">System Health Check</a></p>
+<form method="get" class="grid"><input type="hidden" name="page" value="admin">
+<div class="field"><label>Search filename</label><input name="search" value="<?=e($search)?>"></div>
+<div class="field"><label>Media type</label><select name="type"><option value="">All</option><option value="image" <?=$type==="image"?"selected":""?>>Image</option><option value="video" <?=$type==="video"?"selected":""?>>Video</option></select></div>
+<div class="field"><label>Detection</label><select name="result"><option value="">All</option><?php foreach(["AI-generated Image","Original Image","Inconclusive Image","AI-generated Video","Original Video","Inconclusive Video","AI Image","AI Video","Inconclusive","Analysis Failed"] as $v): ?><option value="<?=e($v)?>" <?=$res===$v?"selected":""?>><?=e($v)?></option><?php endforeach; ?></select></div>
+<div class="field"><label>&nbsp;</label><button>Apply Filter</button></div></form>
+<div class="tablewrap"><table><tr><th>ID</th><th>Preview</th><th>File Name</th><th>Type</th><th>Result</th><th>AI %</th><th>Date</th><th>Actions</th></tr>
+<?php while($r=$records->fetch_assoc()): $mediaUrl=tl_media_url($r["file_path"]??""); $mediaKind=tl_media_kind($r); ?><tr>
+<td><?=e($r["id"])?></td>
+<td><?php if($mediaUrl && $mediaKind==="image"): ?><a href="<?=e($mediaUrl)?>" target="_blank" rel="noopener"><img src="<?=e($mediaUrl)?>" alt="Preview" style="width:100px;height:85px;object-fit:cover;border-radius:9px;border:1px solid #40506d" loading="lazy"></a><?php elseif($mediaUrl && $mediaKind==="video"): ?><video style="width:100px;height:85px;object-fit:cover;border-radius:9px" muted preload="metadata"><source src="<?=e($mediaUrl)?>"></video><?php else: ?><span class="muted">No preview</span><?php endif; ?></td>
+<td><?=e($r["file_name"])?><br><?php if($mediaUrl): ?><a href="<?=e($mediaUrl)?>" target="_blank" rel="noopener">View Media</a><?php endif; ?></td>
+<td><?=e($r["file_type"])?></td><td><?=e($r["detection_result"])?></td><td><?=$r["ai_probability"]===null?"N/A":e($r["ai_probability"])."%"?></td><td><?=e($r["upload_date"])?></td>
+<td><a class="btn secondary" href="?page=admin_result&amp;id=<?=e($r["id"])?>">View Result</a><form method="post" action="?action=delete_media" onsubmit="return confirm('Delete this record and its uploaded file?')"><input type="hidden" name="csrf_token" value="<?=e($token)?>"><input type="hidden" name="id" value="<?=e($r["id"])?>"><button class="danger">Delete</button></form></td></tr><?php endwhile; ?></table></div>
+<p>Page <?=e($p)?> of <?=e($pages)?> — <?=e($total)?> records</p>
+<?php for($i=1;$i<=$pages;$i++): ?><a class="btn secondary" href="?page=admin&amp;p=<?=$i?>&amp;search=<?=urlencode($search)?>&amp;type=<?=urlencode($type)?>&amp;result=<?=urlencode($res)?>"><?=$i?></a> <?php endfor; ?>
 </section>
+<?php $q->close(); ?>
 
 <?php else: ?>
 <section class="hero"><div class="tag">AI MEDIA ANALYSIS</div><h1>Discover the truth behind<br><span>every image & video.</span></h1>
@@ -583,7 +579,7 @@ $rs->bind_param("i",$rid);$rs->execute();$detail=$rs->get_result()->fetch_assoc(
 <?php if(!user_ok()): ?><a class="btn" href="?page=register">Get Started</a> <a class="btn secondary" href="?page=login">Login</a><?php else: ?><a class="btn" href="#upload">Start Analysis</a><?php endif; ?></section>
 <?php if($maintenance && !admin_ok()): ?><div class="notice error">TruthLens is temporarily under maintenance. Please visit again later.</div>
 <?php elseif(user_ok()): ?>
-<section class="panel" id="upload"><h2>Upload Image or Video</h2><p class="muted">Supported: JPG, PNG, WEBP, MP4, WEBM. Maximum size: 500 MB. Media type is detected automatically.</p>
+<section class="panel" id="upload"><h2>Upload Image or Video</h2><p class="muted">Supported: JPG, PNG, WEBP, MP4, WEBM. Maximum size: 64 MB. Media type is detected automatically.</p>
 <form id="uploadForm" enctype="multipart/form-data">
 <input type="hidden" name="csrf_token" value="<?=e($token)?>">
 <div class="field"><label>Select image or video</label><input type="file" id="mediaFile" name="media" accept="image/jpeg,image/png,image/webp,video/mp4,video/webm" required></div>
@@ -639,9 +635,9 @@ $rs->bind_param("i",$rid);$rs->execute();$detail=$rs->get_result()->fetch_assoc(
    if(previewUrl){URL.revokeObjectURL(previewUrl);previewUrl=null;}
    const f=file.files[0];
    if(!f)return;
-   if(f.size>500*1024*1024){
+   if(f.size>64*1024*1024){
      file.value='';
-     error.textContent='Maximum file size is 500 MB.';
+     error.textContent='Maximum file size is 64 MB.';
      error.classList.remove('hidden');
      return;
    }
