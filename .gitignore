@@ -1,0 +1,26 @@
+# Database credentials
+db.php
+
+# Python virtual environment
+ai_env313/
+venv/
+__pycache__/
+*.pyc
+
+# Uploaded media files
+uploads/*
+!uploads/.gitkeep
+
+# Backup and temporary files
+*.log
+*.bak
+*.zip
+*.sql
+
+# Secret configuration
+.env
+.env.*
+
+# Windows files
+Thumbs.db
+desktop.ini
