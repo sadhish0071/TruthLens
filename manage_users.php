@@ -13,9 +13,17 @@ if (session_status() === PHP_SESSION_NONE) {
 
 require_once "db.php";
 
-echo "<h2>TruthLens Session Test</h2>";
+echo "<h2>TruthLens Cookie Test</h2>";
 
 echo "Session Status: " . session_status() . "<br>";
+
+echo "Session Cookie Name: " . htmlspecialchars(session_name()) . "<br>";
+
+echo "Session Cookie Received: ";
+
+echo isset($_COOKIE[session_name()]) ? "YES" : "NO";
+
+echo "<br>";
 
 echo "Admin Login: ";
 
@@ -28,4 +36,4 @@ echo "<br>";
 
 echo "Database: " . ($conn->ping() ? "Connected" : "Not Connected");
 
-exit;
+$conn->close();
