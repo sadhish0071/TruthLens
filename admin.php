@@ -397,6 +397,7 @@ video.preview { background: black; }
     <div class="actions">
         <a href="index.php" class="btn btn-blue">Home</a>
         <a href="history.php" class="btn btn-gray">Upload History</a>
+        <a href="manage_users.php" class="btn btn-green">Manage Users</a>
         <a href="admin_settings.php" class="btn btn-purple">Admin Settings</a>
         <a href="admin_change_password.php" class="btn btn-green">Change Password</a>
         <a href="system_status.php" class="btn btn-purple">System Health Check</a>
