@@ -852,6 +852,108 @@ if ($action === "verify_register") {
     exit;
 }
 
+    
+if ($action === "verify_login") {
+
+    $email = $_SESSION["tl_pending_login_email"] ?? "";
+    $otp = trim($_POST["otp"] ?? "");
+
+    if (
+        !$email ||
+        !filter_var($email, FILTER_VALIDATE_EMAIL) ||
+        !preg_match('/^[0-9]{6}$/', $otp)
+    ) {
+        $_SESSION["tl_flash"] = "Enter the valid 6-digit OTP.";
+        header("Location: ?page=verify_login");
+        exit;
+    }
+
+    $s = $conn->prepare(
+        "SELECT id, otp_hash, expires_at, attempts
+         FROM email_otps
+         WHERE email=? AND purpose='login'
+         LIMIT 1"
+    );
+
+    $s->bind_param("s", $email);
+    $s->execute();
+    $record = $s->get_result()->fetch_assoc();
+    $s->close();
+
+    if (!$record) {
+        unset($_SESSION["tl_pending_login_email"]);
+        $_SESSION["tl_flash"] = "OTP expired. Please login again.";
+        header("Location: ?page=login");
+        exit;
+    }
+
+    if (
+        (int)$record["attempts"] >= 5 ||
+        strtotime($record["expires_at"]) <= time()
+    ) {
+        $del = $conn->prepare(
+            "DELETE FROM email_otps WHERE id=?"
+        );
+        $del->bind_param("i", $record["id"]);
+        $del->execute();
+        $del->close();
+
+        unset($_SESSION["tl_pending_login_email"]);
+        $_SESSION["tl_flash"] = "OTP expired or attempt limit reached. Please login again.";
+        header("Location: ?page=login");
+        exit;
+    }
+
+    if (!password_verify($otp, $record["otp_hash"])) {
+
+        $update = $conn->prepare(
+            "UPDATE email_otps SET attempts=attempts+1 WHERE id=?"
+        );
+        $update->bind_param("i", $record["id"]);
+        $update->execute();
+        $update->close();
+
+        $_SESSION["tl_flash"] = "Incorrect OTP. Please try again.";
+        header("Location: ?page=verify_login");
+        exit;
+    }
+
+    $userQuery = $conn->prepare(
+        "SELECT id,name,email FROM users WHERE email=? LIMIT 1"
+    );
+
+    $userQuery->bind_param("s", $email);
+    $userQuery->execute();
+    $user = $userQuery->get_result()->fetch_assoc();
+    $userQuery->close();
+
+    if (!$user) {
+        unset($_SESSION["tl_pending_login_email"]);
+        $_SESSION["tl_flash"] = "Account not found. Please login again.";
+        header("Location: ?page=login");
+        exit;
+    }
+
+    $delete = $conn->prepare(
+        "DELETE FROM email_otps WHERE id=?"
+    );
+    $delete->bind_param("i", $record["id"]);
+    $delete->execute();
+    $delete->close();
+
+    unset($_SESSION["tl_pending_login_email"]);
+
+    session_regenerate_id(true);
+
+    $_SESSION["tl_user_id"] = (int)$user["id"];
+    $_SESSION["tl_user_name"] = $user["name"];
+    $_SESSION["tl_user_email"] = $user["email"];
+    $_SESSION["tl_csrf"] = bin2hex(random_bytes(32));
+
+    header("Location: " . basename(__FILE__));
+    exit;
+}
+
   
     if ($action === "register") {
 
@@ -957,36 +1059,132 @@ if ($action === "verify_register") {
     exit;
 }
 
-    if ($action === "login") {
-        $email = strtolower(trim($_POST["email"] ?? ""));
-        $pw = $_POST["password"] ?? "";
+   
+if ($action === "login") {
 
-        $s = $conn->prepare(
-            "SELECT id,name,email,password_hash FROM users WHERE email=? LIMIT 1"
-        );
+    $email = strtolower(trim($_POST["email"] ?? ""));
+    $pw = $_POST["password"] ?? "";
 
-        $s->bind_param("s", $email);
-        $s->execute();
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || $pw === "") {
+        $_SESSION["tl_flash"] = "Enter valid email and password.";
+        header("Location: ?page=login");
+        exit;
+    }
 
-        $u = $s->get_result()->fetch_assoc();
-        $s->close();
+    $s = $conn->prepare(
+        "SELECT id,name,email,password_hash FROM users WHERE email=? LIMIT 1"
+    );
 
-        if ($u && password_verify($pw, $u["password_hash"])) {
-            session_regenerate_id(true);
+    $s->bind_param("s", $email);
+    $s->execute();
+    $u = $s->get_result()->fetch_assoc();
+    $s->close();
 
-            $_SESSION["tl_user_id"] = (int)$u["id"];
-            $_SESSION["tl_user_name"] = $u["name"];
-            $_SESSION["tl_user_email"] = $u["email"];
-            $_SESSION["tl_csrf"] = bin2hex(random_bytes(32));
-
-            header("Location: " . basename(__FILE__));
-            exit;
-        }
-
+    if (!$u || !password_verify($pw, $u["password_hash"])) {
         $_SESSION["tl_flash"] = "Incorrect email or password.";
         header("Location: ?page=login");
         exit;
     }
+
+    // Check existing OTP and resend cooldown
+    $check = $conn->prepare(
+        "SELECT id,last_sent_at,expires_at,attempts
+         FROM email_otps
+         WHERE email=? AND purpose='login'
+         LIMIT 1"
+    );
+
+    $check->bind_param("s", $email);
+    $check->execute();
+    $oldOtp = $check->get_result()->fetch_assoc();
+    $check->close();
+
+    if ($oldOtp) {
+
+        $elapsed = time() - strtotime($oldOtp["last_sent_at"]);
+
+        if (
+            (int)$oldOtp["attempts"] < 5 &&
+            strtotime($oldOtp["expires_at"]) > time() &&
+            $elapsed < 60
+        ) {
+            $_SESSION["tl_pending_login_email"] = $email;
+            $_SESSION["tl_flash"] = "OTP already sent. Please verify your email.";
+            header("Location: ?page=verify_login");
+            exit;
+        }
+
+        $del = $conn->prepare(
+            "DELETE FROM email_otps WHERE id=?"
+        );
+        $del->bind_param("i", $oldOtp["id"]);
+        $del->execute();
+        $del->close();
+    }
+
+    // Generate secure OTP
+    $otp = (string)random_int(100000, 999999);
+    $otpHash = password_hash($otp, PASSWORD_DEFAULT);
+
+    $expires = date("Y-m-d H:i:s", time() + 300);
+    $now = date("Y-m-d H:i:s");
+
+    $stmt = $conn->prepare(
+        "INSERT INTO email_otps
+        (email,purpose,otp_hash,expires_at,attempts,last_sent_at)
+        VALUES (?, 'login', ?, ?, 0, ?)"
+    );
+
+    if (!$stmt) {
+        $_SESSION["tl_flash"] = "Unable to start login verification.";
+        header("Location: ?page=login");
+        exit;
+    }
+
+    $stmt->bind_param(
+        "ssss",
+        $email,
+        $otpHash,
+        $expires,
+        $now
+    );
+
+    if (!$stmt->execute()) {
+        $stmt->close();
+        $_SESSION["tl_flash"] = "Unable to start login verification.";
+        header("Location: ?page=login");
+        exit;
+    }
+
+    $stmt->close();
+
+    $message = "Your TruthLens login OTP is: " .
+        $otp . "\n\nThis OTP expires in 5 minutes.";
+
+    if (!truthlens_send_email(
+        $email,
+        "TruthLens Login OTP",
+        $message
+    )) {
+        $del = $conn->prepare(
+            "DELETE FROM email_otps WHERE email=? AND purpose='login'"
+        );
+        $del->bind_param("s", $email);
+        $del->execute();
+        $del->close();
+
+        $_SESSION["tl_flash"] = "Unable to send login OTP. Please try again later.";
+        header("Location: ?page=login");
+        exit;
+    }
+
+    $_SESSION["tl_pending_login_email"] = $email;
+    $_SESSION["tl_flash"] = "Login OTP sent to your email.";
+
+    header("Location: ?page=verify_login");
+    exit;
+}
+
 
     if ($action === "admin_login") {
         $un = trim($_POST["username"] ?? "");
@@ -1815,6 +2013,39 @@ footer{text-align:center;color:var(--muted);padding:35px 0}
 
     <p>
         <a href="?page=register">Back to Registration</a>
+    </p>
+</section>
+
+
+<?php elseif($page === "verify_login"): ?>
+
+<section class="panel" style="max-width:520px;margin:55px auto">
+    <h2>Verify Login OTP</h2>
+
+    <p>Enter the 6-digit OTP sent to your registered email.</p>
+
+    <form method="post" action="?action=verify_login">
+        <input type="hidden" name="csrf_token" value="<?=e($token)?>">
+
+        <div class="field">
+            <label>Email OTP</label>
+            <input
+                type="text"
+                name="otp"
+                inputmode="numeric"
+                pattern="[0-9]{6}"
+                maxlength="6"
+                minlength="6"
+                placeholder="Enter 6-digit OTP"
+                required
+            >
+        </div>
+
+        <button type="submit">Verify Login OTP</button>
+    </form>
+
+    <p>
+        <a href="?page=login">Back to Login</a>
     </p>
 </section>
 
