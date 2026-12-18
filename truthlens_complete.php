@@ -1186,6 +1186,232 @@ if ($action === "login") {
 }
 
 
+if ($action === "forgot_password") {
+
+    $email = strtolower(trim($_POST["email"] ?? ""));
+
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $_SESSION["tl_flash"] = "Enter a valid email address.";
+        header("Location: ?page=forgot_password");
+        exit;
+    }
+
+    $s = $conn->prepare(
+        "SELECT id FROM users WHERE email=? LIMIT 1"
+    );
+    $s->bind_param("s", $email);
+    $s->execute();
+    $user = $s->get_result()->fetch_assoc();
+    $s->close();
+
+    // Same response whether account exists or not.
+    $_SESSION["tl_flash"] =
+        "If the account exists, a password reset OTP will be sent.";
+
+    if ($user) {
+
+        $otp = (string)random_int(100000, 999999);
+        $otpHash = password_hash($otp, PASSWORD_DEFAULT);
+        $expires = date("Y-m-d H:i:s", time() + 300);
+        $now = date("Y-m-d H:i:s");
+
+        $check = $conn->prepare(
+            "SELECT id,last_sent_at FROM email_otps
+             WHERE email=? AND purpose='reset' LIMIT 1"
+        );
+        $check->bind_param("s", $email);
+        $check->execute();
+        $old = $check->get_result()->fetch_assoc();
+        $check->close();
+
+        if ($old && time() - strtotime($old["last_sent_at"]) < 60) {
+            $_SESSION["tl_pending_reset_email"] = $email;
+            header("Location: ?page=verify_reset");
+            exit;
+        }
+
+        $del = $conn->prepare(
+            "DELETE FROM email_otps WHERE email=? AND purpose='reset'"
+        );
+        $del->bind_param("s", $email);
+        $del->execute();
+        $del->close();
+
+        $stmt = $conn->prepare(
+            "INSERT INTO email_otps
+             (email,purpose,otp_hash,expires_at,attempts,last_sent_at)
+             VALUES (?, 'reset', ?, ?, 0, ?)"
+        );
+
+        if ($stmt) {
+            $stmt->bind_param("ssss", $email, $otpHash, $expires, $now);
+
+            if ($stmt->execute()) {
+                $message = "Your TruthLens password reset OTP is: "
+                    . $otp . "\n\nThis OTP expires in 5 minutes.";
+
+                if (truthlens_send_email(
+                    $email,
+                    "TruthLens Password Reset OTP",
+                    $message
+                )) {
+                    $_SESSION["tl_pending_reset_email"] = $email;
+                } else {
+                    $del = $conn->prepare(
+                        "DELETE FROM email_otps WHERE email=? AND purpose='reset'"
+                    );
+                    $del->bind_param("s", $email);
+                    $del->execute();
+                    $del->close();
+                }
+            }
+
+            $stmt->close();
+        }
+    }
+
+    header("Location: ?page=verify_reset");
+    exit;
+}
+
+    
+// Verify password reset OTP
+if ($action === "verify_reset") {
+
+    $email = $_SESSION["tl_pending_reset_email"] ?? "";
+    $otp = trim($_POST["otp"] ?? "");
+
+    if (
+        !$email ||
+        !filter_var($email, FILTER_VALIDATE_EMAIL) ||
+        !preg_match('/^[0-9]{6}$/', $otp)
+    ) {
+        $_SESSION["tl_flash"] = "Invalid OTP request. Please try again.";
+        header("Location: ?page=forgot_password");
+        exit;
+    }
+
+    $s = $conn->prepare(
+        "SELECT id,otp_hash,expires_at,attempts
+         FROM email_otps
+         WHERE email=? AND purpose='reset'
+         LIMIT 1"
+    );
+    $s->bind_param("s", $email);
+    $s->execute();
+    $record = $s->get_result()->fetch_assoc();
+    $s->close();
+
+    if (
+        !$record ||
+        (int)$record["attempts"] >= 5 ||
+        strtotime($record["expires_at"]) <= time()
+    ) {
+        unset($_SESSION["tl_pending_reset_email"]);
+        $_SESSION["tl_flash"] = "OTP expired. Please request a new one.";
+        header("Location: ?page=forgot_password");
+        exit;
+    }
+
+    if (!password_verify($otp, $record["otp_hash"])) {
+
+        $update = $conn->prepare(
+            "UPDATE email_otps SET attempts=attempts+1 WHERE id=?"
+        );
+        $update->bind_param("i", $record["id"]);
+        $update->execute();
+        $update->close();
+
+        $_SESSION["tl_flash"] = "Incorrect OTP. Please try again.";
+        header("Location: ?page=verify_reset");
+        exit;
+    }
+
+    $verified = $conn->prepare(
+        "UPDATE email_otps SET verified_at=NOW() WHERE id=?"
+    );
+    $verified->bind_param("i", $record["id"]);
+    $verified->execute();
+    $verified->close();
+
+    $_SESSION["tl_reset_verified_email"] = $email;
+    unset($_SESSION["tl_pending_reset_email"]);
+
+    header("Location: ?page=reset_password");
+    exit;
+}
+
+
+// Update password after OTP verification
+if ($action === "reset_password") {
+
+    $email = $_SESSION["tl_reset_verified_email"] ?? "";
+    $password = $_POST["password"] ?? "";
+    $confirm = $_POST["confirm_password"] ?? "";
+
+    if (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $_SESSION["tl_flash"] = "Please verify your email OTP first.";
+        header("Location: ?page=forgot_password");
+        exit;
+    }
+
+    if (strlen($password) < 8 || $password !== $confirm) {
+        $_SESSION["tl_flash"] =
+            "Passwords must match and contain at least 8 characters.";
+        header("Location: ?page=reset_password");
+        exit;
+    }
+
+    $check = $conn->prepare(
+        "SELECT id FROM email_otps
+         WHERE email=? AND purpose='reset'
+         AND verified_at IS NOT NULL
+         AND expires_at > NOW()
+         LIMIT 1"
+    );
+    $check->bind_param("s", $email);
+    $check->execute();
+    $verifiedOtp = $check->get_result()->fetch_assoc();
+    $check->close();
+
+    if (!$verifiedOtp) {
+        unset($_SESSION["tl_reset_verified_email"]);
+        $_SESSION["tl_flash"] = "OTP verification expired. Please try again.";
+        header("Location: ?page=forgot_password");
+        exit;
+    }
+
+    $hash = password_hash($password, PASSWORD_DEFAULT);
+
+    $update = $conn->prepare(
+        "UPDATE users SET password_hash=? WHERE email=?"
+    );
+    $update->bind_param("ss", $hash, $email);
+
+    if (!$update->execute() || $update->affected_rows !== 1) {
+        $update->close();
+        $_SESSION["tl_flash"] = "Password update failed. Please try again.";
+        header("Location: ?page=reset_password");
+        exit;
+    }
+
+    $update->close();
+
+    $delete = $conn->prepare(
+        "DELETE FROM email_otps WHERE email=? AND purpose='reset'"
+    );
+    $delete->bind_param("s", $email);
+    $delete->execute();
+    $delete->close();
+
+    unset($_SESSION["tl_reset_verified_email"]);
+
+    $_SESSION["tl_flash"] = "Password changed successfully. Please login.";
+    header("Location: ?page=login");
+    exit;
+}
+
+    
     if ($action === "admin_login") {
         $un = trim($_POST["username"] ?? "");
         $pw = $_POST["password"] ?? "";
@@ -2071,9 +2297,89 @@ footer{text-align:center;color:var(--muted);padding:35px 0}
 <button>Login</button>
 </form>
 
+<p>
+    <a href="?page=forgot_password">Forgot Password?</a>
+</p>
+    
 <p>New user? <a href="?page=register">Create account</a></p>
 </section>
 
+
+<?php elseif($page === "forgot_password"): ?>
+
+<section class="panel" style="max-width:520px;margin:55px auto">
+    <h2>Forgot Password</h2>
+    <p>Enter your registered email to receive a password reset OTP.</p>
+
+    <form method="post" action="?action=forgot_password">
+        <input type="hidden" name="csrf_token" value="<?=e($token)?>">
+
+        <div class="field">
+            <label>Email</label>
+            <input type="email" name="email" required>
+        </div>
+
+        <button type="submit">Send Reset OTP</button>
+    </form>
+
+    <p><a href="?page=login">Back to Login</a></p>
+</section>
+
+
+<?php elseif($page === "verify_reset"): ?>
+
+<section class="panel" style="max-width:520px;margin:55px auto">
+    <h2>Verify Reset OTP</h2>
+    <p>Enter the 6-digit OTP sent to your email.</p>
+
+    <form method="post" action="?action=verify_reset">
+        <input type="hidden" name="csrf_token" value="<?=e($token)?>">
+
+        <div class="field">
+            <label>Email OTP</label>
+            <input
+                type="text"
+                name="otp"
+                inputmode="numeric"
+                pattern="[0-9]{6}"
+                maxlength="6"
+                minlength="6"
+                placeholder="Enter 6-digit OTP"
+                required
+            >
+        </div>
+
+        <button type="submit">Verify OTP</button>
+    </form>
+
+    <p><a href="?page=forgot_password">Back</a></p>
+</section>
+
+
+<?php elseif($page === "reset_password"): ?>
+
+<section class="panel" style="max-width:520px;margin:55px auto">
+    <h2>Reset New Password</h2>
+    <p>Enter your new password.</p>
+
+    <form method="post" action="?action=reset_password">
+        <input type="hidden" name="csrf_token" value="<?=e($token)?>">
+
+        <div class="field">
+            <label>New Password</label>
+            <input type="password" name="password" minlength="8" required>
+        </div>
+
+        <div class="field">
+            <label>Confirm New Password</label>
+            <input type="password" name="confirm_password" minlength="8" required>
+        </div>
+
+        <button type="submit">Update Password</button>
+    </form>
+</section>
+
+    
 <?php elseif($page === "admin_login"): ?>
 
 <section class="panel" style="max-width:520px;margin:55px auto">
