@@ -1896,6 +1896,7 @@ $token = csrf();
 <!doctype html>
 <html lang="en">
 <head>
+    <meta name="google-site-verification" content="BqmOXbfdQFBEHYBDhgYzev9PGf0qFLPTx50453Fka44" />
     <link rel="icon" type="image/png" href="truthlens-logo.png?v=2">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
