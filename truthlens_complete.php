@@ -1908,6 +1908,9 @@ $token = csrf();
 <meta property="og:description" content="Analyze images and videos to check whether media may be AI-generated or manipulated with TruthLens.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://truthlens-cys1.onrender.com/">
+<meta property="og:image" content="https://truthlens-cys1.onrender.com/truthlens-logo.png">
+<meta property="og:image:alt" content="TruthLens AI Media Detection Logo">
+<meta name="twitter:image" content="https://truthlens-cys1.onrender.com/truthlens-logo.png">
 
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="TruthLens - Free AI Image & Video Detection">
