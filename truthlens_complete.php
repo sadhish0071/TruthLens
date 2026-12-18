@@ -760,6 +760,99 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && $action !== "upload") {
         exit;
     }
 
+    
+if ($action === "verify_register") {
+
+    $email = $_SESSION["tl_pending_register_email"] ?? "";
+    $otp = trim($_POST["otp"] ?? "");
+
+    if (
+        !$email ||
+        !filter_var($email, FILTER_VALIDATE_EMAIL) ||
+        !preg_match('/^[0-9]{6}$/', $otp)
+    ) {
+        $_SESSION["tl_flash"] = "Enter the valid 6-digit OTP.";
+        header("Location: ?page=verify_register");
+        exit;
+    }
+
+    $s = $conn->prepare(
+        "SELECT id, otp_hash, expires_at, attempts,
+                pending_name, pending_password_hash
+         FROM email_otps
+         WHERE email=? AND purpose='register'
+         LIMIT 1"
+    );
+
+    $s->bind_param("s", $email);
+    $s->execute();
+    $record = $s->get_result()->fetch_assoc();
+    $s->close();
+
+    if (!$record) {
+        $_SESSION["tl_flash"] = "OTP expired. Please register again.";
+        unset($_SESSION["tl_pending_register_email"]);
+        header("Location: ?page=register");
+        exit;
+    }
+
+    if (
+        (int)$record["attempts"] >= 5 ||
+        strtotime($record["expires_at"]) <= time()
+    ) {
+        $_SESSION["tl_flash"] = "OTP expired or attempt limit reached. Please register again.";
+        unset($_SESSION["tl_pending_register_email"]);
+        header("Location: ?page=register");
+        exit;
+    }
+
+    if (!password_verify($otp, $record["otp_hash"])) {
+
+        $update = $conn->prepare(
+            "UPDATE email_otps SET attempts=attempts+1 WHERE id=?"
+        );
+        $update->bind_param("i", $record["id"]);
+        $update->execute();
+        $update->close();
+
+        $_SESSION["tl_flash"] = "Incorrect OTP. Please try again.";
+        header("Location: ?page=verify_register");
+        exit;
+    }
+
+    $name = $record["pending_name"];
+    $passwordHash = $record["pending_password_hash"];
+
+    $insert = $conn->prepare(
+        "INSERT INTO users(name,email,password_hash) VALUES(?,?,?)"
+    );
+
+    $insert->bind_param("sss", $name, $email, $passwordHash);
+
+    if (!$insert->execute()) {
+        $insert->close();
+        $_SESSION["tl_flash"] = "Account creation failed. Please try again.";
+        header("Location: ?page=register");
+        exit;
+    }
+
+    $insert->close();
+
+    $delete = $conn->prepare(
+        "DELETE FROM email_otps WHERE id=?"
+    );
+    $delete->bind_param("i", $record["id"]);
+    $delete->execute();
+    $delete->close();
+
+    unset($_SESSION["tl_pending_register_email"]);
+
+    $_SESSION["tl_flash"] = "Registration successful. Please login.";
+    header("Location: ?page=login");
+    exit;
+}
+
+  
     if ($action === "register") {
         $name = trim($_POST["name"] ?? "");
         $email = strtolower(trim($_POST["email"] ?? ""));
@@ -1618,6 +1711,40 @@ footer{text-align:center;color:var(--muted);padding:35px 0}
 <p>Already registered? <a href="?page=login">Login</a></p>
 </section>
 
+
+<?php elseif($page === "verify_register"): ?>
+
+<section class="panel" style="max-width:520px;margin:55px auto">
+    <h2>Verify Your Email</h2>
+
+    <p>Enter the 6-digit OTP sent to your registered email.</p>
+
+    <form method="post" action="?action=verify_register">
+        <input type="hidden" name="csrf_token" value="<?=e($token)?>">
+
+        <div class="field">
+            <label>Email OTP</label>
+            <input
+                type="text"
+                name="otp"
+                inputmode="numeric"
+                pattern="[0-9]{6}"
+                maxlength="6"
+                minlength="6"
+                placeholder="Enter 6-digit OTP"
+                required
+            >
+        </div>
+
+        <button type="submit">Verify OTP</button>
+    </form>
+
+    <p>
+        <a href="?page=register">Back to Registration</a>
+    </p>
+</section>
+
+    
 <?php elseif($page === "login"): ?>
 
 <section class="panel" style="max-width:520px;margin:55px auto">
