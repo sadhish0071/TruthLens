@@ -1791,7 +1791,8 @@ if ($action === "health_check") {
     <html>
     <head>
         <meta charset="utf-8">
-        <title>TruthLens Health Check</title>
+        <title>TruthLens - Free AI Image & Video Detection</title>
+<meta name="description" content="TruthLens helps you analyze images and videos to check whether media may be AI-generated or manipulated. Upload your media and view the detection results online.">
         <style>
             body{font:16px Arial;background:#08111f;color:#edf5ff;padding:30px}
             table{border-collapse:collapse;width:100%;max-width:850px}
