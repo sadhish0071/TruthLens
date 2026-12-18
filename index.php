@@ -5,7 +5,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-    <title>TruthLens - AI Media Detection</title>
+    <title>TruthLens - Free AI Image & Video Detection</title>
+<meta name="description" content="TruthLens helps you analyze images and videos to check whether media may be AI-generated or manipulated. Upload your media and view the detection results online.">
 
     <link rel="icon" type="image/png" href="truthlens-logo.png?v=2">
 
