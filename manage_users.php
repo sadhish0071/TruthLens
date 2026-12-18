@@ -13,27 +13,36 @@ if (session_status() === PHP_SESSION_NONE) {
 
 require_once "db.php";
 
-echo "<h2>TruthLens Cookie Test</h2>";
+echo "<!DOCTYPE html>";
+echo "<html lang='en'>";
+echo "<head>";
+echo "<meta charset='UTF-8'>";
+echo "<meta name='viewport' content='width=device-width, initial-scale=1.0'>";
+echo "<title>Manage Users Session Test</title>";
+echo "</head>";
+echo "<body>";
 
-echo "Session Status: " . session_status() . "<br>";
+echo "<h2>Manage Users Session Test</h2>";
 
-echo "Session Cookie Name: " . htmlspecialchars(session_name()) . "<br>";
+echo "<p>Session Status: " . session_status() . "</p>";
 
-echo "Session Cookie Received: ";
+echo "<p>Session Cookie Name: " .
+    htmlspecialchars(session_name(), ENT_QUOTES, "UTF-8") . "</p>";
 
-echo isset($_COOKIE[session_name()]) ? "YES" : "NO";
+$cookieStatus = isset($_COOKIE[session_name()]) ? "YES" : "NO";
+echo "<p>Cookie Received: " . $cookieStatus . "</p>";
 
-echo "<br>";
-
-echo "Admin Login: ";
-
-echo (
+$adminStatus = (
     isset($_SESSION["truthlens_admin"]) &&
     $_SESSION["truthlens_admin"] === true
 ) ? "YES" : "NO";
 
-echo "<br>";
+echo "<p>Admin Login: " . $adminStatus . "</p>";
 
-echo "Database: " . ($conn->ping() ? "Connected" : "Not Connected");
+echo "<p>Database: " .
+    ($conn->ping() ? "Connected" : "Not Connected") . "</p>";
+
+echo "</body>";
+echo "</html>";
 
 $conn->close();
