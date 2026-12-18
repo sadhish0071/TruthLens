@@ -854,34 +854,108 @@ if ($action === "verify_register") {
 
   
     if ($action === "register") {
-        $name = trim($_POST["name"] ?? "");
-        $email = strtolower(trim($_POST["email"] ?? ""));
-        $pw = $_POST["password"] ?? "";
 
-        if ($name === "" || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($pw) < 8) {
-            $_SESSION["tl_flash"] = "Enter valid details. Password must be at least 8 characters.";
-            header("Location: ?page=register");
-            exit;
-        }
+    $name = trim($_POST["name"] ?? "");
+    $email = strtolower(trim($_POST["email"] ?? ""));
+    $pw = $_POST["password"] ?? "";
 
-        $hash = password_hash($pw, PASSWORD_DEFAULT);
-
-        $s = $conn->prepare(
-            "INSERT INTO users(name,email,password_hash) VALUES(?,?,?)"
-        );
-
-        $s->bind_param("sss", $name, $email, $hash);
-
-        if ($s->execute()) {
-            $_SESSION["tl_flash"] = "Registration successful. Please login.";
-            header("Location: ?page=login");
-            exit;
-        }
-
-        $_SESSION["tl_flash"] = "Email already registered or database error.";
+    if (
+        $name === "" ||
+        !filter_var($email, FILTER_VALIDATE_EMAIL) ||
+        strlen($pw) < 8
+    ) {
+        $_SESSION["tl_flash"] = "Enter valid details. Password must be at least 8 characters.";
         header("Location: ?page=register");
         exit;
     }
+
+    $check = $conn->prepare(
+        "SELECT id FROM users WHERE email=? LIMIT 1"
+    );
+
+    $check->bind_param("s", $email);
+    $check->execute();
+    $existing = $check->get_result()->fetch_assoc();
+    $check->close();
+
+    if ($existing) {
+        $_SESSION["tl_flash"] = "Email already registered. Please login.";
+        header("Location: ?page=login");
+        exit;
+    }
+
+    $otp = (string)random_int(100000, 999999);
+    $otpHash = password_hash($otp, PASSWORD_DEFAULT);
+    $passwordHash = password_hash($pw, PASSWORD_DEFAULT);
+
+    $expires = date("Y-m-d H:i:s", time() + 300);
+    $now = date("Y-m-d H:i:s");
+
+    $del = $conn->prepare(
+        "DELETE FROM email_otps WHERE email=? AND purpose='register'"
+    );
+    $del->bind_param("s", $email);
+    $del->execute();
+    $del->close();
+
+    $stmt = $conn->prepare(
+        "INSERT INTO email_otps
+        (email, purpose, otp_hash, expires_at, attempts,
+         last_sent_at, pending_name, pending_password_hash)
+        VALUES (?, 'register', ?, ?, 0, ?, ?, ?)"
+    );
+
+    if (!$stmt) {
+        $_SESSION["tl_flash"] = "Unable to start registration.";
+        header("Location: ?page=register");
+        exit;
+    }
+
+    $stmt->bind_param(
+        "ssssss",
+        $email,
+        $otpHash,
+        $expires,
+        $now,
+        $name,
+        $passwordHash
+    );
+
+    if (!$stmt->execute()) {
+        $stmt->close();
+        $_SESSION["tl_flash"] = "Unable to start registration.";
+        header("Location: ?page=register");
+        exit;
+    }
+
+    $stmt->close();
+
+    $message = "Your TruthLens registration OTP is: " .
+        $otp . "\n\nThis OTP expires in 5 minutes.";
+
+    if (!truthlens_send_email(
+        $email,
+        "TruthLens Registration OTP",
+        $message
+    )) {
+        $del = $conn->prepare(
+            "DELETE FROM email_otps WHERE email=? AND purpose='register'"
+        );
+        $del->bind_param("s", $email);
+        $del->execute();
+        $del->close();
+
+        $_SESSION["tl_flash"] = "Unable to send OTP. Please try again later.";
+        header("Location: ?page=register");
+        exit;
+    }
+
+    $_SESSION["tl_pending_register_email"] = $email;
+    $_SESSION["tl_flash"] = "OTP sent to your email. Please verify it.";
+
+    header("Location: ?page=verify_register");
+    exit;
+}
 
     if ($action === "login") {
         $email = strtolower(trim($_POST["email"] ?? ""));
