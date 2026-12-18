@@ -5,6 +5,7 @@
  * Keep db.php, image_test.py, video_test.py and models folder.
  */
 
+require_once __DIR__ . "/brevo_mailer.php";
 ini_set("session.use_strict_mode", "1");
 session_set_cookie_params([
     "httponly" => true,
