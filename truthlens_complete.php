@@ -1904,6 +1904,8 @@ $token = csrf();
 <title>TruthLens - Free AI Image & Video Detection</title>
     <meta name="description" content="TruthLens helps you analyze images and videos to check whether media may be AI-generated or manipulated. Upload your media and view the detection results online.">
     <link rel="canonical" href="https://truthlens-cys1.onrender.com/">
+    <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-5960619750361753"
+     crossorigin="anonymous"></script>
 
 <meta property="og:title" content="TruthLens - Free AI Image & Video Detection">
 <meta property="og:description" content="Analyze images and videos to check whether media may be AI-generated or manipulated with TruthLens.">
